@@ -1,6 +1,7 @@
 // v4l2enc_test: exercises src/v4l2/v4l2_encoder.* on the Pi with synthetic frames.
 //   ./v4l2enc_test --w 1920 --h 1080 --fps 60 --frames 300 --kbps 15000 --fmt bgr4 --out /tmp/t.h264
 // Options: --dev PATH  --fmt nv12|bgr4|bgr3  --color RRGGBB (solid colour, for colour-matrix check)
+//          --skip a,b,..  (debug: fps,colorspace,gop,repseq,profile,level,bitrate,mode,capsize)  --cap-first  --bisect
 //          --idr-every N  --bitrate-at N:KBPS  --realtime (pace at --fps)  --info (only print device info)
 #include "../src/v4l2/v4l2_encoder.h"
 
@@ -96,7 +97,7 @@ static void fill_frame(uint8_t *dst, const config &c, const input_layout &L, int
 int main(int argc, char **argv) {
   config cfg;
   int frames = 120, idr_every = 0, br_at = -1, br_to = 0;
-  bool solid = false, realtime = false, info_only = false;
+  bool solid = false, realtime = false, info_only = false, bisect = false;
   int cr = 0, cg = 0, cb = 0;
   std::string out_path;
   for (int i = 1; i < argc; ++i) {
@@ -112,6 +113,18 @@ int main(int argc, char **argv) {
     else if (a == "--idr-every") idr_every = atoi(next().c_str());
     else if (a == "--realtime") realtime = true;
     else if (a == "--info") info_only = true;
+    else if (a == "--cap-first") cfg.cap_first = true;
+    else if (a == "--bisect") bisect = true;
+    else if (a == "--skip") {
+      std::string l = next();
+      size_t p = 0;
+      while (p <= l.size()) {
+        size_t q = l.find(',', p);
+        if (q == std::string::npos) q = l.size();
+        if (q > p) cfg.skip.insert(l.substr(p, q - p));
+        p = q + 1;
+      }
+    }
     else if (a == "--fmt") {
       std::string f = next();
       cfg.in_fmt = f == "bgr4" ? input_format::bgr4 : f == "bgr3" ? input_format::bgr3 : input_format::nv12;
@@ -129,9 +142,36 @@ int main(int argc, char **argv) {
     }
   }
 
+  if (bisect) {
+    const char *names[] = {"fps", "colorspace", "gop", "repseq", "profile", "level", "bitrate", "mode", "capsize"};
+    auto try_open = [&](config c, const std::string &label) {
+      encoder e;
+      std::string er;
+      bool ok = e.open(c, er);
+      printf("%-34s %s%s\n", label.c_str(), ok ? "OK" : "FAIL ", ok ? "" : er.c_str());
+      return ok;
+    };
+    try_open(cfg, "as configured");
+    config c = cfg;
+    c.cap_first = !cfg.cap_first;
+    try_open(c, cfg.cap_first ? "output-first" : "capture-first");
+    for (auto n : names) {
+      c = cfg;
+      c.skip.insert(n);
+      try_open(c, std::string("skip ") + n);
+    }
+    c = cfg;
+    for (auto n : names) c.skip.insert(n);
+    try_open(c, "skip ALL");
+    c.cap_first = true;
+    try_open(c, "skip ALL + capture-first");
+    return 0;
+  }
+
   encoder enc;
   std::string err;
   if (!enc.open(cfg, err)) {
+    printf("%s", enc.describe().c_str());
     fprintf(stderr, "open failed: %s\n", err.c_str());
     return 1;
   }

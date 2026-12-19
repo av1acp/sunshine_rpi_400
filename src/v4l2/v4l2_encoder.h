@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -31,6 +32,8 @@ namespace v4l2enc {
     int h264_level = -1;  ///< V4L2_MPEG_VIDEO_H264_LEVEL_*; -1 = 4.0
     int qp_min = -1;  ///< -1 = leave driver default
     int qp_max = -1;
+    std::set<std::string> skip;  ///< debugging: fps,colorspace,gop,repseq,profile,level,bitrate,mode,capsize
+    bool cap_first = false;  ///< debugging: STREAMON(CAPTURE) before STREAMON(OUTPUT)
   };
 
   /// Memory layout of one input buffer as accepted by the driver (read after open()).

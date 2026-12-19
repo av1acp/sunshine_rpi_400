@@ -220,9 +220,14 @@ namespace v4l2enc {
     mplane_ = mp;
     desc << "device " << path << (mplane_ ? " (multiplanar)" : " (single-plane)") << "\n";
 
+    auto skipped = [&](const char *n) {
+      return cfg.skip.count(n) > 0;
+    };
     auto fail = [&](const std::string &m) {
       err = m;
+      std::string d = desc.str();
       close();
+      describe_ = d;
       return false;
     };
 
@@ -238,10 +243,12 @@ namespace v4l2enc {
         p.pixelformat = pf;
         p.field = V4L2_FIELD_NONE;
         p.num_planes = 1;
-        p.colorspace = V4L2_COLORSPACE_REC709;
-        p.ycbcr_enc = V4L2_YCBCR_ENC_709;
-        p.quantization = V4L2_QUANTIZATION_LIM_RANGE;
-        p.xfer_func = V4L2_XFER_FUNC_709;
+        if (!skipped("colorspace")) {
+          p.colorspace = V4L2_COLORSPACE_REC709;
+          p.ycbcr_enc = V4L2_YCBCR_ENC_709;
+          p.quantization = V4L2_QUANTIZATION_LIM_RANGE;
+          p.xfer_func = V4L2_XFER_FUNC_709;
+        }
       } else {
         auto &p = f.fmt.pix;
         p.width = cfg.width;
@@ -299,7 +306,9 @@ namespace v4l2enc {
         p.pixelformat = V4L2_PIX_FMT_H264;
         p.field = V4L2_FIELD_NONE;
         p.num_planes = 1;
-        p.plane_fmt[0].sizeimage = want_size;
+        if (!skipped("capsize")) {
+          p.plane_fmt[0].sizeimage = want_size;
+        }
       } else {
         auto &p = f.fmt.pix;
         p.width = cfg.width;
@@ -319,7 +328,7 @@ namespace v4l2enc {
       v4l2_streamparm sp {};
       sp.type = out_type();
       sp.parm.output.timeperframe = {1, static_cast<uint32_t>(cfg.fps)};
-      if (!xioctl(VIDIOC_S_PARM, &sp)) {
+      if (!skipped("fps") && !xioctl(VIDIOC_S_PARM, &sp)) {
         desc << "[warn] S_PARM(fps) failed: " << std::strerror(errno) << "\n";
       }
     }
@@ -327,15 +336,21 @@ namespace v4l2enc {
     // ---- controls (Phase 0: VBR works, CBR breaks STREAMON) ----
     {
       std::string w;
-      try_clamped_ctrl(V4L2_CID_MPEG_VIDEO_BITRATE_MODE, V4L2_MPEG_VIDEO_BITRATE_MODE_VBR, "bitrate_mode", w);
-      try_clamped_ctrl(V4L2_CID_MPEG_VIDEO_BITRATE, cfg.bitrate_kbps * 1000, "bitrate", w);
-      try_clamped_ctrl(V4L2_CID_MPEG_VIDEO_GOP_SIZE, cfg.gop, "gop_size", w);
-      try_clamped_ctrl(V4L2_CID_MPEG_VIDEO_REPEAT_SEQ_HEADER, 1, "repeat_sequence_header", w);
-      try_clamped_ctrl(V4L2_CID_MPEG_VIDEO_H264_PROFILE,
+if (!skipped("mode")) {
+        try_clamped_ctrl(V4L2_CID_MPEG_VIDEO_BITRATE_MODE, V4L2_MPEG_VIDEO_BITRATE_MODE_VBR, "bitrate_mode", w);
+      }if (!skipped("bitrate")) {
+        try_clamped_ctrl(V4L2_CID_MPEG_VIDEO_BITRATE, cfg.bitrate_kbps * 1000, "bitrate", w);
+      }if (!skipped("gop")) {
+        try_clamped_ctrl(V4L2_CID_MPEG_VIDEO_GOP_SIZE, cfg.gop, "gop_size", w);
+      }if (!skipped("repseq")) {
+        try_clamped_ctrl(V4L2_CID_MPEG_VIDEO_REPEAT_SEQ_HEADER, 1, "repeat_sequence_header", w);
+      }if (!skipped("profile")) {
+        try_clamped_ctrl(V4L2_CID_MPEG_VIDEO_H264_PROFILE,
                        cfg.h264_profile >= 0 ? cfg.h264_profile : V4L2_MPEG_VIDEO_H264_PROFILE_HIGH, "h264_profile", w);
-      try_clamped_ctrl(V4L2_CID_MPEG_VIDEO_H264_LEVEL,
+      }if (!skipped("level")) {
+        try_clamped_ctrl(V4L2_CID_MPEG_VIDEO_H264_LEVEL,
                        cfg.h264_level >= 0 ? cfg.h264_level : V4L2_MPEG_VIDEO_H264_LEVEL_4_0, "h264_level", w);
-      if (cfg.qp_min >= 0) {
+      }      if (cfg.qp_min >= 0) {
         try_clamped_ctrl(V4L2_CID_MPEG_VIDEO_H264_MIN_QP, cfg.qp_min, "h264_min_qp", w);
       }
       if (cfg.qp_max >= 0) {
@@ -360,13 +375,13 @@ namespace v4l2enc {
     desc << "buffers input=" << in_bufs_.size() << " capture=" << cap_bufs_.size() << "\n";
 
     // ---- STREAMON ----
-    uint32_t t = out_type();
-    if (!xioctl(VIDIOC_STREAMON, &t)) {
-      return fail(errno_str("STREAMON(OUTPUT)"));
+    uint32_t first = cfg.cap_first ? cap_type() : out_type();
+    uint32_t second = cfg.cap_first ? out_type() : cap_type();
+    if (!xioctl(VIDIOC_STREAMON, &first)) {
+      return fail(errno_str(cfg.cap_first ? "STREAMON(CAPTURE)" : "STREAMON(OUTPUT)"));
     }
-    t = cap_type();
-    if (!xioctl(VIDIOC_STREAMON, &t)) {
-      return fail(errno_str("STREAMON(CAPTURE)"));
+    if (!xioctl(VIDIOC_STREAMON, &second)) {
+      return fail(errno_str(cfg.cap_first ? "STREAMON(OUTPUT)" : "STREAMON(CAPTURE)"));
     }
     describe_ = desc.str();
     return true;
