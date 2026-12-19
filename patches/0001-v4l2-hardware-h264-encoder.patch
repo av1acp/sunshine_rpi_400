@@ -1,0 +1,151 @@
+diff --git a/cmake/compile_definitions/linux.cmake b/cmake/compile_definitions/linux.cmake
+index 485e419..d7eb3a8 100644
+--- a/cmake/compile_definitions/linux.cmake
++++ b/cmake/compile_definitions/linux.cmake
+@@ -10,6 +10,12 @@ else()
+     add_compile_definitions(SUNSHINE_PLATFORM="linux")
+ endif()
+ 
++# V4L2 hardware H.264 encoder (Raspberry Pi 4/400)
++list(APPEND PLATFORM_TARGET_FILES
++        "${CMAKE_SOURCE_DIR}/src/v4l2/bgra_to_nv12.cpp"
++        "${CMAKE_SOURCE_DIR}/src/v4l2/v4l2_encoder.cpp"
++        "${CMAKE_SOURCE_DIR}/src/v4l2/video_v4l2.cpp")
++
+ # AppImage
+ if(${SUNSHINE_BUILD_APPIMAGE})
+     # use relative assets path for AppImage
+diff --git a/src/video.cpp b/src/video.cpp
+index 843a19a..cd5a1e7 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -35,6 +35,9 @@ extern "C" {
+ #include "platform/common.h"
+ #include "sync.h"
+ #include "video.h"
++#if defined(__linux__)
++  #include "v4l2/video_v4l2.h"
++#endif
+ 
+ #ifdef _WIN32
+ extern "C" {
+@@ -1446,6 +1449,45 @@ namespace video {
+   };
+ #endif
+ 
++#if defined(__linux__)
++  // Raspberry Pi 4/400 hardware H.264 encoder through V4L2 M2M (bcm2835-codec). System-memory capture only.
++  encoder_t v4l2 {
++    "v4l2"sv,
++    std::make_unique<encoder_platform_formats_v4l2>(),
++    {
++      {},  // Common options
++      {},  // SDR-specific options
++      {},  // HDR-specific options
++      {},  // YUV444 SDR-specific options
++      {},  // YUV444 HDR-specific options
++      {},  // Fallback options
++      {},  // codec name (AV1 unsupported)
++      {},  // capabilities
++    },
++    {
++      {},  // Common options
++      {},  // SDR-specific options
++      {},  // HDR-specific options
++      {},  // YUV444 SDR-specific options
++      {},  // YUV444 HDR-specific options
++      {},  // Fallback options
++      {},  // codec name (HEVC unsupported)
++      {},  // capabilities
++    },
++    {
++      {},  // Common options
++      {},  // SDR-specific options
++      {},  // HDR-specific options
++      {},  // YUV444 SDR-specific options
++      {},  // YUV444 HDR-specific options
++      {},  // Fallback options
++      "h264_v4l2"s,
++      {},  // capabilities
++    },
++    H264_ONLY | PARALLEL_ENCODING  // flags
++  };
++#endif
++
+   static const std::vector encoders {
+ #ifndef __APPLE__
+     &nvenc,
+@@ -1461,6 +1503,9 @@ namespace video {
+   #endif
+     &vaapi,
+ #endif
++#if defined(__linux__)
++    &v4l2,
++#endif
+ #ifdef __APPLE__
+     &videotoolbox,
+ #endif
+@@ -1927,6 +1972,27 @@ namespace video {
+     return 0;
+   }
+ 
++#if defined(__linux__)
++  /**
++   * @brief Encode one frame on the V4L2 hardware encoder and queue the resulting packet.
++   */
++  int encode_v4l2(int64_t frame_nr, v4l2_encode_session_t &session, safe::mail_raw_t::queue_t<packet_t> &packets, void *channel_data, std::optional<std::chrono::steady_clock::time_point> frame_timestamp) {
++    std::vector<uint8_t> data;
++    bool idr = false;
++    if (!session.encode_frame(frame_nr, data, idr) || data.empty()) {
++      BOOST_LOG(error) << "V4L2 encoder returned no packet";
++      return -1;
++    }
++
++    auto packet = std::make_unique<packet_raw_generic>(std::move(data), frame_nr, idr);
++    packet->channel_data = channel_data;
++    packet->frame_timestamp = frame_timestamp;
++    packets->raise(std::move(packet));
++
++    return 0;
++  }
++#endif
++
+   /**
+    * @brief Encode one captured frame and queue packets for transmission.
+    *
+@@ -1943,6 +2009,11 @@ namespace video {
+     } else if (auto nvenc_session = dynamic_cast<nvenc_encode_session_t *>(&session)) {
+       return encode_nvenc(frame_nr, *nvenc_session, packets, channel_data, frame_timestamp);
+     }
++#if defined(__linux__)
++    else if (auto v4l2_session = dynamic_cast<v4l2_encode_session_t *>(&session)) {
++      return encode_v4l2(frame_nr, *v4l2_session, packets, channel_data, frame_timestamp);
++    }
++#endif
+ 
+     return -1;
+   }
+@@ -2380,6 +2451,11 @@ namespace video {
+       auto nvenc_encode_device = boost::dynamic_pointer_cast<platf::nvenc_encode_device_t>(std::move(encode_device));
+       return make_nvenc_encode_session(config, std::move(nvenc_encode_device));
+     }
++#if defined(__linux__)
++    else if (auto v4l2_device = dynamic_cast<v4l2_encode_device_t *>(encode_device.get())) {
++      return v4l2_encode_session_t::create(config, v4l2_device->colorspace);
++    }
++#endif
+ 
+     return nullptr;
+   }
+@@ -2616,6 +2692,11 @@ namespace video {
+     } else if (dynamic_cast<const encoder_platform_formats_nvenc *>(encoder.platform_formats.get())) {
+       result = disp.make_nvenc_encode_device(pix_fmt);
+     }
++#if defined(__linux__)
++    else if (dynamic_cast<const encoder_platform_formats_v4l2 *>(encoder.platform_formats.get())) {
++      result = std::make_unique<v4l2_encode_device_t>();
++    }
++#endif
+ 
+     if (result) {
+       result->colorspace = colorspace;

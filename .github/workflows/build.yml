@@ -6,7 +6,6 @@ on:
     paths-ignore:
       - 'docs/**'
       - 'tools/**'
-      - 'src/v4l2/**'
       - '.github/workflows/v4l2-tool.yml'
   workflow_dispatch:
 
@@ -46,6 +45,8 @@ jobs:
 
       - name: Apply our patch series (patches/*.patch)
         run: |
+          # our own sources (v4l2 encoder + converter + Sunshine glue) live in src/v4l2 and are copied in unmodified
+          mkdir -p upstream/src/v4l2 && cp src/v4l2/* upstream/src/v4l2/
           shopt -s nullglob
           patches=(patches/*.patch)
           echo "patch files found: ${#patches[@]}"
