@@ -114,6 +114,7 @@ int main(int argc, char **argv) {
     else if (a == "--realtime") realtime = true;
     else if (a == "--info") info_only = true;
     else if (a == "--cap-first") cfg.cap_first = true;
+    else if (a == "--level") cfg.h264_level = atoi(next().c_str());
     else if (a == "--fps-queue") cfg.fps_queue = atoi(next().c_str());
     else if (a == "--bisect") bisect = true;
     else if (a == "--skip") {

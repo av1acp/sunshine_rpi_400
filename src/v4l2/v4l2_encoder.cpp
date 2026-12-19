@@ -32,6 +32,25 @@ namespace v4l2enc {
       return fourcc_for(f);
     }
 
+    /// Smallest H.264 level whose macroblock-rate limit fits the stream (1080p30 -> 4.0, 1080p60 -> 4.2).
+    int auto_level(int w, int h, int fps, std::string &name) {
+      const long mbs = static_cast<long>((w + 15) / 16) * ((h + 15) / 16) * fps;
+      if (mbs <= 108000) {
+        name = "3.1";
+        return V4L2_MPEG_VIDEO_H264_LEVEL_3_1;
+      }
+      if (mbs <= 216000) {
+        name = "3.2";
+        return V4L2_MPEG_VIDEO_H264_LEVEL_3_2;
+      }
+      if (mbs <= 245760) {
+        name = "4.0";
+        return V4L2_MPEG_VIDEO_H264_LEVEL_4_0;
+      }
+      name = "4.2";
+      return V4L2_MPEG_VIDEO_H264_LEVEL_4_2;
+    }
+
     std::string errno_str(const char *what) {
       return std::string(what) + ": " + std::strerror(errno);
     }
@@ -323,6 +342,17 @@ namespace v4l2enc {
       desc << "output H264 sizeimage=" << sz << "\n";
     }
 
+    // ---- level must be set BEFORE the frame-rate hint: 1080p60 is rejected at STREAMON under level 4.0 ----
+    if (!skipped("level")) {
+      std::string lname = "cfg", w;
+      int lvl = cfg.h264_level;
+      if (lvl < 0) {
+        lvl = auto_level(cfg.width, cfg.height, cfg.fps, lname);
+      }
+      try_clamped_ctrl(V4L2_CID_MPEG_VIDEO_H264_LEVEL, lvl, "h264_level", w);
+      desc << "h264 level " << lname << (w.empty() ? "" : " " + w) << "\n";
+    }
+
     // ---- frame rate hint ----
     if (!skipped("fps")) {
       for (int q = 0; q < 2; ++q) {
@@ -356,9 +386,6 @@ if (!skipped("mode")) {
       }if (!skipped("profile")) {
         try_clamped_ctrl(V4L2_CID_MPEG_VIDEO_H264_PROFILE,
                        cfg.h264_profile >= 0 ? cfg.h264_profile : V4L2_MPEG_VIDEO_H264_PROFILE_HIGH, "h264_profile", w);
-      }if (!skipped("level")) {
-        try_clamped_ctrl(V4L2_CID_MPEG_VIDEO_H264_LEVEL,
-                       cfg.h264_level >= 0 ? cfg.h264_level : V4L2_MPEG_VIDEO_H264_LEVEL_4_0, "h264_level", w);
       }      if (cfg.qp_min >= 0) {
         try_clamped_ctrl(V4L2_CID_MPEG_VIDEO_H264_MIN_QP, cfg.qp_min, "h264_min_qp", w);
       }
