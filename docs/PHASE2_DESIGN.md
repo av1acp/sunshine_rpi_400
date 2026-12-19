@@ -1,0 +1,56 @@
+# Phase 2.0 — Design note: V4L2 H.264 backend for Sunshine (tag v2026.914.233613)
+
+Findings come from reading upstream source (line numbers are for this tag). Nothing here is compiled/tested yet.
+
+## 1. How upstream dispatches encoders (src/video.cpp)
+- `encode_session_t` (video.h) = abstract: `convert(img)`, `request_idr_frame()`, `request_normal_frame()`, `invalidate_ref_frames(first,last)`.
+- Two implementations: `avcodec_encode_session_t` (~L430) and `nvenc_encode_session_t` (~L546, own non-FFmpeg path = our template).
+- Dispatch is **dynamic_cast chains** in 4 places:
+  1. `encode()` ~L1940 -> `encode_avcodec` / `encode_nvenc` (nvenc: `session.encode_frame(frame_nr)` -> `packet_raw_generic(data, index, idr)` -> `packets->raise`)
+  2. `make_encode_session()` ~L2375
+  3. `make_encode_device()` ~L2576 (via `encoder.platform_formats` dynamic_cast; avcodec/nvenc ask the *display* for a device)
+  4. `encoders` vector ~L1449 (probe order; `software` last, has ALWAYS_REPROBE)
+- Capture loop `encode_run` (~L2406): per frame -> `session->convert(*img)` then `encode(...)`; IDR requests come via mail `idr_events` -> `request_idr_frame()`; `invalidate_ref_frames_events` -> `invalidate_ref_frames()`.
+- `validate_encoder` (~L3068) probes with 1080p60 configs: needs display with `encoder.platform_formats->dev_type`, `disp->is_codec_supported(...)`, `make_encode_device` + session + first packet must be IDR. Set `H264_ONLY` so HEVC/AV1 probes are skipped.
+- `packet_raw_generic` (video.h ~L590) already exists for non-FFmpeg encoders: VUI check is skipped for non-avcodec packets.
+
+## 2. Key design decision: do NOT touch per-platform display classes
+avcodec/nvenc devices are created by `display_t::make_*_encode_device()` overrides in each capture backend (kms/wlgrab/pipewire/...).
+For `mem_type_e::system` (CPU RGB frames, e.g. `wlr_ram_t`) no such device is needed: upstream's software encoder builds its own device in video.cpp.
+=> our `make_encode_device()` branch constructs `v4l2_encode_device_t` **directly** (no display hook), requires `dev_type = mem_type_e::system`.
+Result: works with every existing system-memory capture backend (wlr-screencopy, KMS ram, X11, portal) with zero changes in src/platform/linux/*grab.cpp.
+
+## 3. Planned file/patch layout (patches/0001-*.patch)
+| File | Change |
+|---|---|
+| `src/video.h` | `struct encoder_platform_formats_v4l2 : encoder_platform_formats_t` (dev_type=system, nv12) |
+| `src/video.cpp` | `v4l2_encode_session_t` (mirror nvenc), `encode_v4l2()`, branches in `encode()`, `make_encode_session()`, `make_encode_device()`; `encoder_t v4l2 {...}` flags `H264_ONLY|PARALLEL_ENCODING`; add `&v4l2` before `&software` (Linux, ifdef) |
+| `src/platform/linux/v4l2_encoder.{h,cpp}` (new) | raw V4L2 M2M device class: open, formats, controls, buffers, QBUF/DQBUF, IDR, bitrate |
+| `cmake/compile_definitions/linux.cmake` | add the two files (+ `SUNSHINE_BUILD_V4L2`) |
+Keep v4l2 code in its own files so the patch to video.cpp stays small and rebases easily onto newer upstream tags.
+
+## 4. V4L2 device layer (v4l2_encoder.cpp)
+- Node: auto-detect `V4L2_CAP_VIDEO_M2M_MPLANE` device whose CAPTURE side lists H264 (expect `/dev/video11`, driver bcm2835-codec); config override.
+- OUTPUT queue: NV12 (Milestone A), WxH from client config, MMAP, N=4 buffers. CAPTURE queue: H264, MMAP, N=4.
+- Controls (Phase 0 verified): `video_bitrate_mode=VBR` (NOT CBR: STREAMON fails), `video_bitrate`, `video_gop_size` (large), `repeat_sequence_header=1`, `h264_profile`/`h264_level`, QP min/max, no B-frames.
+- Frame flow (synchronous like nvenc): `convert()` fills OUTPUT buffer -> `QBUF`; `encode_frame()` sets `force_key_frame` if requested, `poll()` CAPTURE with timeout, `DQBUF`, copy bytes into `std::vector<uint8_t>`, re-queue buffer; IDR flag from `V4L2_BUF_FLAG_KEYFRAME`.
+- `invalidate_ref_frames()` -> not supported by HW -> just request IDR (same as nvenc fallback).
+- Teardown: STREAMOFF both queues, munmap, close; resolution/bitrate change = full re-init.
+- Resolution: width/height step 2, 32..1920. Client >1920 wide must be rejected at probe (return failure so Sunshine falls back / client picks lower).
+
+## 5. Milestones
+- **A (first working)**: CPU BGRA(img_t, pixel_pitch 4) -> NV12 using NEON-friendly loop (or swscale: already linked). Colorspace from `encode_device_t::colorspace` (rec709, limited range default).
+  - A0 shortcut to test on the Pi: set OUTPUT format to BGR3/RGB3 (firmware does colour conversion; CPU only drops alpha). Unknown: which matrix/range firmware applies -> compare colours; keep only if correct.
+- **B (zero-copy)**: needs a capture path that yields dma-buf on a non-VAAPI/CUDA display (upstream vram paths are tied to vaapi/cuda `mem_type_e`), i.e. new `mem_type_e::dmabuf` handling in wlgrab/kmsgrab + GLES/V3D RGB->NV12 into a CMA dma-buf, then `V4L2_MEMORY_DMABUF`. Do only after A works and CPU/latency numbers show it is needed. Cheaper intermediate (B'): one memcpy of RGB into a CMA dma-buf and let firmware convert.
+
+## 6. Risks / open questions (verify on Pi, not assumed)
+1. CMA pressure (free CMA 1–27 MB seen): 4+4 buffers at 1080p NV12 ≈ 3 MB each OUTPUT + CAPTURE sizes; may need `cma-<N>` overlay. Make buffer count configurable.
+2. Does firmware set VUI colour/range correctly? Sunshine sends colorspace separately; check Moonlight output colours.
+3. Is wlr-screencopy on labwc delivering SHM frames fast enough at 1080p60 (CPU copy + convert on Cortex-A72)? Measure capture fps independent of encode.
+4. `validate_encoder` / `probe_encoders` may contain more avcodec-specific assumptions than seen (L3266–3440 not fully read yet).
+5. Sunshine web-UI/config: add `encoder = v4l2` name so it can be forced; auto-probe order must not break stock behaviour on other hardware (guard with `#ifdef __linux__` and a runtime check that the V4L2 device exists).
+
+## 7. Next concrete steps (2.1)
+1. Read remaining probe code (L3266–3440) + `config.cpp` encoder option handling.
+2. Write `v4l2_encoder.{h,cpp}` standalone, plus a tiny test tool (CI-built) that encodes a synthetic NV12 stream to a .h264 file -> run on the Pi to validate the device layer before integrating with Sunshine.
+3. Then wire into video.cpp as patch 0001.

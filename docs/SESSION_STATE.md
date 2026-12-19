@@ -20,9 +20,9 @@ with *hardware* H.264 encoding via our own V4L2 M2M backend (own code, no third-
 - Upstream official release encoders on Linux: NVENC, VAAPI, Vulkan, software. No V4L2 M2M.
 
 ## Next steps
-1. Speed up CI (user complaint: build too slow): ccache via actions/cache mounted into the container, cache the upstream clone, trim disk-cleanup step, maybe prebuilt deps image on GHCR. Needs a look at how scripts/linux_build.sh passes compiler/cmake args.
+1. ~~Speed up CI~~ DONE (commit c4ba6a9): ccache via CMAKE_*_COMPILER_LAUNCHER env + actions/cache; warm run #5 = 4m32s total (container build 137s vs 729s cold). Remaining: upstream fetch 110s (could cache), deps in-container.
 2. Download build-2 .deb on the Pi, `apt-get -s install` dry-run (not yet done; /home/pi/sunci on the Pi holds old CI logs only).
-3. Phase 2: v4l2_encode_session_t in patches/0001-*.patch (direct V4L2: NV12 in, H.264 out, VBR, IDR on demand via force_key_frame, DMABUF import). Milestone A = CPU RGB->NV12; Milestone B = GPU (GLES/V3D) conversion into a CMA dma-buf, zero-copy.
+3. Phase 2.0 DONE -> see docs/PHASE2_DESIGN.md (key decision: construct v4l2 device directly in make_encode_device, no per-display hooks; system-memory capture only for Milestone A). Phase 2.1 next: standalone v4l2_encoder + test tool, then patch 0001. Phase 2: v4l2_encode_session_t in patches/0001-*.patch (direct V4L2: NV12 in, H.264 out, VBR, IDR on demand via force_key_frame, DMABUF import). Milestone A = CPU RGB->NV12; Milestone B = GPU (GLES/V3D) conversion into a CMA dma-buf, zero-copy.
 4. Phase 4/5: tuning, systemd service, udev/uinput, firewall ports, rollback to stock .deb.
 
 ## Environment notes
