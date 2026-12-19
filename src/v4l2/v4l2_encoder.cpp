@@ -383,7 +383,10 @@ if (!skipped("mode")) {
         try_clamped_ctrl(V4L2_CID_MPEG_VIDEO_BITRATE, cfg.bitrate_kbps * 1000, "bitrate", w);
       }if (!skipped("gop")) {
         try_clamped_ctrl(V4L2_CID_MPEG_VIDEO_GOP_SIZE, cfg.gop, "gop_size", w);
-      }if (!skipped("repseq")) {
+      }if (!skipped("iperiod")) {
+        try_clamped_ctrl(V4L2_CID_MPEG_VIDEO_H264_I_PERIOD, cfg.gop, "h264_i_period", w);
+      }
+      if (!skipped("repseq")) {
         try_clamped_ctrl(V4L2_CID_MPEG_VIDEO_REPEAT_SEQ_HEADER, 1, "repeat_sequence_header", w);
       }if (!skipped("profile")) {
         try_clamped_ctrl(V4L2_CID_MPEG_VIDEO_H264_PROFILE,
@@ -406,6 +409,7 @@ if (!skipped("mode")) {
       };
       desc << "readback:";
       rb(V4L2_CID_MPEG_VIDEO_GOP_SIZE, "gop");
+      rb(V4L2_CID_MPEG_VIDEO_H264_I_PERIOD, "i_period");
       rb(V4L2_CID_MPEG_VIDEO_BITRATE, "bitrate");
       rb(V4L2_CID_MPEG_VIDEO_BITRATE_MODE, "mode");
       rb(V4L2_CID_MPEG_VIDEO_REPEAT_SEQ_HEADER, "repseq");
