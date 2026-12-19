@@ -33,6 +33,7 @@ namespace v4l2enc {
     int qp_min = -1;  ///< -1 = leave driver default
     int qp_max = -1;
     std::set<std::string> skip;  ///< debugging: fps,colorspace,gop,repseq,profile,level,bitrate,mode,capsize
+    int fps_queue = 0;  ///< debugging: S_PARM target 0=OUTPUT 1=CAPTURE 2=both
     bool cap_first = false;  ///< debugging: STREAMON(CAPTURE) before STREAMON(OUTPUT)
   };
 

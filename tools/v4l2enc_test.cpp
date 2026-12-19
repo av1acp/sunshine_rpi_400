@@ -114,6 +114,7 @@ int main(int argc, char **argv) {
     else if (a == "--realtime") realtime = true;
     else if (a == "--info") info_only = true;
     else if (a == "--cap-first") cfg.cap_first = true;
+    else if (a == "--fps-queue") cfg.fps_queue = atoi(next().c_str());
     else if (a == "--bisect") bisect = true;
     else if (a == "--skip") {
       std::string l = next();
@@ -165,6 +166,14 @@ int main(int argc, char **argv) {
     try_open(c, "skip ALL");
     c.cap_first = true;
     try_open(c, "skip ALL + capture-first");
+    for (int fq = 0; fq < 3; ++fq) {
+      for (int fps : {24, 30, 60}) {
+        c = cfg;
+        c.fps_queue = fq;
+        c.fps = fps;
+        try_open(c, std::string("fps ") + std::to_string(fps) + " on " + (fq == 0 ? "OUTPUT" : fq == 1 ? "CAPTURE" : "both"));
+      }
+    }
     return 0;
   }
 

@@ -324,12 +324,21 @@ namespace v4l2enc {
     }
 
     // ---- frame rate hint ----
-    {
-      v4l2_streamparm sp {};
-      sp.type = out_type();
-      sp.parm.output.timeperframe = {1, static_cast<uint32_t>(cfg.fps)};
-      if (!skipped("fps") && !xioctl(VIDIOC_S_PARM, &sp)) {
-        desc << "[warn] S_PARM(fps) failed: " << std::strerror(errno) << "\n";
+    if (!skipped("fps")) {
+      for (int q = 0; q < 2; ++q) {
+        if ((q == 0 && cfg.fps_queue == 1) || (q == 1 && cfg.fps_queue == 0)) {
+          continue;
+        }
+        v4l2_streamparm sp {};
+        sp.type = q == 0 ? out_type() : cap_type();
+        auto &tpf = q == 0 ? sp.parm.output.timeperframe : sp.parm.capture.timeperframe;
+        tpf = {1, static_cast<uint32_t>(cfg.fps)};
+        const char *qn = q == 0 ? "OUTPUT" : "CAPTURE";
+        if (!xioctl(VIDIOC_S_PARM, &sp)) {
+          desc << "[warn] S_PARM(" << qn << ") failed: " << std::strerror(errno) << "\n";
+        } else {
+          desc << "S_PARM(" << qn << ") -> " << tpf.numerator << "/" << tpf.denominator << "\n";
+        }
       }
     }
 
