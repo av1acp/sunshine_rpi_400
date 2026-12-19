@@ -5,7 +5,7 @@ on:
     branches: [main]
     paths:
       - 'src/v4l2/**'
-      - 'tools/v4l2enc_test.cpp'
+      - 'tools/*.cpp'
       - '.github/workflows/v4l2-tool.yml'
   workflow_dispatch:
 
@@ -23,12 +23,16 @@ jobs:
           mkdir -p out
           g++ -std=c++17 -O2 -Wall -Wextra -static-libstdc++ -static-libgcc \
               tools/v4l2enc_test.cpp src/v4l2/v4l2_encoder.cpp -o out/v4l2enc_test
-          file out/v4l2enc_test; ls -la out
+          g++ -std=c++17 -O2 -Wall -Wextra -static-libstdc++ -static-libgcc -pthread \
+              tools/conv_bench.cpp src/v4l2/bgra_to_nv12.cpp -o out/conv_bench
+          ls -la out
+      - name: Run converter test on the arm64 runner (must be bit-exact NEON == scalar)
+        run: ./out/conv_bench 1920 1080 30 | tee out/conv_bench_ci.txt
       - name: Publish pre-release (Pi can wget it)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="v4l2enc-${{ github.run_number }}"
-          gh release create "$tag" out/v4l2enc_test --repo "$GITHUB_REPOSITORY" --prerelease \
+          gh release create "$tag" out/v4l2enc_test out/conv_bench --repo "$GITHUB_REPOSITORY" --prerelease \
             --title "$tag (v4l2 encoder test tool)" \
             --notes "Built from ${GITHUB_SHA}. Usage: see tools/v4l2enc_test.cpp header."
