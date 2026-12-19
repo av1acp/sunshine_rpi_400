@@ -54,3 +54,24 @@ Keep v4l2 code in its own files so the patch to video.cpp stays small and rebase
 1. Read remaining probe code (L3266–3440) + `config.cpp` encoder option handling.
 2. Write `v4l2_encoder.{h,cpp}` standalone, plus a tiny test tool (CI-built) that encodes a synthetic NV12 stream to a .h264 file -> run on the Pi to validate the device layer before integrating with Sunshine.
 3. Then wire into video.cpp as patch 0001.
+
+## 8. Phase 2.1 results (measured on the Pi 400, tool release v4l2enc-N, driver bcm2835-codec 6.18.50)
+Device layer `src/v4l2/v4l2_encoder.{h,cpp}` + `tools/v4l2enc_test.cpp` work. Findings:
+- Node `/dev/video11` is **multiplanar** M2M. Input formats incl. NV12, BGR3/RGB3, `BGR4`, `AB24`, YUYV...
+- **STREAMON failed with ESRCH** until fixed: H.264 level must fit the stream's macroblock rate. 1080p60 under level 4.0 is rejected (`S_PARM` fps=60 on OUTPUT). Fix = auto level (<=245760 MB/s -> 4.0, else 4.2) and set level BEFORE the fps hint. 24/30 fps worked with 4.0.
+- **GOP**: `video_gop_size` is accepted/read back but the firmware ignores it (IDR every 60 frames). `h264_i_period` is the effective control (verified: keyframes only at 0 and 300 with 300). On-demand IDR via `force_key_frame` works.
+- Rate control: VBR + fps hint gives target bitrate accurately (15 Mbps target -> 15008 kbps, 1080p60 realtime, 600/600 frames, 36 C, no throttling).
+- Throughput (as fast as possible, includes the tool's synthetic frame generation): 1080p NV12 ~72 fps, BGR4 ~65 fps.
+- Encoder pipeline latency (submit -> packet): ~33 ms avg at 1080p60 realtime (p95 ~39 ms) ~ 2 frames. Phase 4 should look for lower-latency settings.
+- First packet has SPS+PPS+IDR (repeat_sequence_header works); level reported 4.2 by ffprobe.
+- **Colour (decoded with ffmpeg, solid colours)**:
+  - NV12 path with our CPU BT.709 limited conversion: matches expected 709 within +-1 (red 62/102/240, green 172/42/26, blue 32/240/118).
+  - Firmware RGB->YUV conversion uses **BT.601 limited** regardless of the V4L2 colorspace fields (driver echoes 709, firmware ignores). VUI in the stream says bt709, so using it for a 709 stream shifts colours.
+  - Byte order: use fourcc `AB24` (V4L2_PIX_FMT_RGBA32) for Sunshine's B,G,R,A memory: red decodes as red. `BGR4` swaps R/B.
+  - Decision: use firmware conversion (AB24, zero CPU colour work) only when the negotiated Sunshine colourspace is rec601 limited; otherwise CPU NEON BGRA->NV12 with BT.709 (or the negotiated matrix/range).
+- Pitfall: `wget -O file` truncates the existing binary when a download stalls; use a temp file + mv.
+
+## 9. Next (2.2)
+1. NEON BGRA->NV12 converter (709/601, limited/full) as a unit-testable function; benchmark on Pi at 1080p.
+2. Wire `v4l2_encode_session_t` into video.cpp (patch 0001) per section 3, using `h264_i_period`, auto level, AB24 for rec601, NV12 otherwise.
+3. CI copies `src/v4l2/*` into the upstream tree before building (single source of truth), patch only adds hooks + CMake lines.
