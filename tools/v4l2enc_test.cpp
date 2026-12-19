@@ -74,7 +74,7 @@ static void fill_frame(uint8_t *dst, const config &c, const input_layout &L, int
       }
     }
   } else {
-    int bpp = c.in_fmt == input_format::bgr4 ? 4 : 3;
+    int bpp = (c.in_fmt == input_format::bgr4 || c.in_fmt == input_format::rgba32) ? 4 : 3;
     for (int y = 0; y < H; ++y) {
       uint8_t *row = dst + size_t(y) * L.stride;
       for (int x = 0; x < W; ++x) {
@@ -114,6 +114,7 @@ int main(int argc, char **argv) {
     else if (a == "--realtime") realtime = true;
     else if (a == "--info") info_only = true;
     else if (a == "--cap-first") cfg.cap_first = true;
+    else if (a == "--gop") cfg.gop = atoi(next().c_str());
     else if (a == "--level") cfg.h264_level = atoi(next().c_str());
     else if (a == "--fps-queue") cfg.fps_queue = atoi(next().c_str());
     else if (a == "--bisect") bisect = true;
@@ -129,7 +130,7 @@ int main(int argc, char **argv) {
     }
     else if (a == "--fmt") {
       std::string f = next();
-      cfg.in_fmt = f == "bgr4" ? input_format::bgr4 : f == "bgr3" ? input_format::bgr3 : input_format::nv12;
+      cfg.in_fmt = f == "bgr4" ? input_format::bgr4 : f == "bgr3" ? input_format::bgr3 : f == "rgba" ? input_format::rgba32 : input_format::nv12;
     } else if (a == "--color") {
       unsigned v = strtoul(next().c_str(), nullptr, 16);
       solid = true; cr = (v >> 16) & 255; cg = (v >> 8) & 255; cb = v & 255;

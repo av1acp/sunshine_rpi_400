@@ -16,6 +16,7 @@ namespace v4l2enc {
     nv12,  ///< Y plane then interleaved UV (firmware path, no colour conversion)
     bgr4,  ///< 32-bit BGRA/BGRX (matches Sunshine img_t, firmware converts)
     bgr3,  ///< 24-bit BGR
+    rgba32,  ///< 'AB24' V4L2_PIX_FMT_RGBA32 (testing which byte order the firmware really expects)
   };
 
   struct config {

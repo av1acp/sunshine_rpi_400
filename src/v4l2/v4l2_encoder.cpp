@@ -24,6 +24,8 @@ namespace v4l2enc {
           return V4L2_PIX_FMT_BGR32;  // driver lists 'BGR4': byte order B,G,R,X (= Sunshine BGRA/BGRX)
         case input_format::bgr3:
           return V4L2_PIX_FMT_BGR24;
+        case input_format::rgba32:
+          return V4L2_PIX_FMT_RGBA32;
       }
       return V4L2_PIX_FMT_NV12;
     }
@@ -395,6 +397,21 @@ if (!skipped("mode")) {
       if (!w.empty()) {
         desc << w << "\n";
       }
+      auto rb = [&](uint32_t id, const char *n) {
+        v4l2_control g {};
+        g.id = id;
+        if (xioctl(VIDIOC_G_CTRL, &g)) {
+          desc << " " << n << "=" << g.value;
+        }
+      };
+      desc << "readback:";
+      rb(V4L2_CID_MPEG_VIDEO_GOP_SIZE, "gop");
+      rb(V4L2_CID_MPEG_VIDEO_BITRATE, "bitrate");
+      rb(V4L2_CID_MPEG_VIDEO_BITRATE_MODE, "mode");
+      rb(V4L2_CID_MPEG_VIDEO_REPEAT_SEQ_HEADER, "repseq");
+      rb(V4L2_CID_MPEG_VIDEO_H264_PROFILE, "profile");
+      rb(V4L2_CID_MPEG_VIDEO_H264_LEVEL, "level");
+      desc << "\n";
     }
 
     // ---- buffers ----
