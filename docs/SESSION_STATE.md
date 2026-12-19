@@ -33,3 +33,4 @@ with *hardware* H.264 encoding via our own V4L2 M2M backend (own code, no third-
 - v4l2 device layer + test tool verified on Pi (see docs/PHASE2_DESIGN.md section 8). Tool CI: .github/workflows/v4l2-tool.yml -> releases `v4l2enc-N`. Main build.yml ignores docs/tools/src/v4l2 pushes.
 - Next: Phase 2.2 (NEON BGRA->NV12, then patch 0001 wiring into video.cpp).
 - Pi has MCP (Tailfc895e): load via tool_search('start_process'); use interact_with_process (raw, empty input) to read output of running procs.
+- Phase 2.2 DONE: NEON BGRA->NV12 bit-exact, 3.1 ms/frame @1080p on Pi (docs/PHASE2_DESIGN.md s.10). Next: Phase 2.3 = patch 0001 wiring into video.cpp.

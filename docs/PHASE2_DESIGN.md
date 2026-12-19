@@ -75,3 +75,12 @@ Device layer `src/v4l2/v4l2_encoder.{h,cpp}` + `tools/v4l2enc_test.cpp` work. Fi
 1. NEON BGRA->NV12 converter (709/601, limited/full) as a unit-testable function; benchmark on Pi at 1080p.
 2. Wire `v4l2_encode_session_t` into video.cpp (patch 0001) per section 3, using `h264_i_period`, auto level, AB24 for rec601, NV12 otherwise.
 3. CI copies `src/v4l2/*` into the upstream tree before building (single source of truth), patch only adds hooks + CMake lines.
+
+## 10. Phase 2.2 results: NEON BGRA->NV12 (src/v4l2/bgra_to_nv12.{h,cpp}, tools/conv_bench.cpp)
+- Q8 integer coefficients for BT.709/BT.601 x limited/full; 4:2:0 chroma = rounded 2x2 RGB average then converted.
+- **NEON is bit-exact with the scalar reference** (checked in CI on the arm64 runner and on the Pi) for all 4 matrix/range combos; max error vs double-precision ideal ~1.3 levels.
+- Pi 400 (Cortex-A72), 1080p: **scalar 17 ms, NEON 3.1 ms/frame** (~18% of one core at 60 fps). 4 threads were *slower* (3.6 ms, memory-bound + thread overhead) -> keep single-threaded.
+- `bgra_to_nv12_rows()` exists for row-range splitting if ever needed. Requires even width/height.
+- Pipeline decision unchanged: rec601-limited -> firmware (AB24), else NEON 709/601/full into the NV12 input buffer.
+
+## 11. Next (2.3): patch 0001 wiring into upstream video.cpp (see section 3), CI copies src/v4l2/* into the upstream tree.
