@@ -1,0 +1,34 @@
+name: build-v4l2enc-test
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/v4l2/**'
+      - 'tools/v4l2enc_test.cpp'
+      - '.github/workflows/v4l2-tool.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build v4l2enc_test (native arm64, libstdc++ static so it runs on trixie)
+        run: |
+          mkdir -p out
+          g++ -std=c++17 -O2 -Wall -Wextra -static-libstdc++ -static-libgcc \
+              tools/v4l2enc_test.cpp src/v4l2/v4l2_encoder.cpp -o out/v4l2enc_test
+          file out/v4l2enc_test; ls -la out
+      - name: Publish pre-release (Pi can wget it)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v4l2enc-${{ github.run_number }}"
+          gh release create "$tag" out/v4l2enc_test --repo "$GITHUB_REPOSITORY" --prerelease \
+            --title "$tag (v4l2 encoder test tool)" \
+            --notes "Built from ${GITHUB_SHA}. Usage: see tools/v4l2enc_test.cpp header."

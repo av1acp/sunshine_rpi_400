@@ -3,6 +3,11 @@ name: build-sunshine-rpi400
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - 'tools/**'
+      - 'src/v4l2/**'
+      - '.github/workflows/v4l2-tool.yml'
   workflow_dispatch:
 
 permissions:
