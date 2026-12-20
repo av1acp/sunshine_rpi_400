@@ -84,3 +84,14 @@ Device layer `src/v4l2/v4l2_encoder.{h,cpp}` + `tools/v4l2enc_test.cpp` work. Fi
 - Pipeline decision unchanged: rec601-limited -> firmware (AB24), else NEON 709/601/full into the NV12 input buffer.
 
 ## 11. Next (2.3): patch 0001 wiring into upstream video.cpp (see section 3), CI copies src/v4l2/* into the upstream tree.
+
+## 12. Phase 2.3 status: patch 0001 integrated, probe PASSES on the Pi (build-7)
+- Patch `patches/0001-v4l2-hardware-h264-encoder.patch` (video.cpp hooks + linux.cmake) applies cleanly; our sources are copied from `src/v4l2/*` into the upstream tree by CI before `git apply`. Full CI build 3m40s (cold deps, warm ccache).
+- On the Pi (labwc/wlroots, `capture = wlr`, `encoder = v4l2`): Sunshine logs `Found H.264 encoder: h264_v4l2 [v4l2]`, `PASSED supported`, `VUI_PARAMETERS supported`, HEVC/AV1/HDR/444 correctly unsupported. Web UI + mDNS come up.
+- Gotchas found:
+  - Default capture order tries `portalgrab` first and blocks on a xdg-desktop-portal permission dialog; use `capture = wlr` in sunshine.conf (until we change the default/order).
+  - The .deb ships NO systemd unit; Sunshine is started manually: `XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-0 sunshine` (Phase 5: write a proper user unit).
+  - Probe runs several test configs (display+EGL init each) -> noisy log, harmless.
+  - Captured frame size must equal stream size (no scaling yet): convert() logs an error and fails otherwise -> client must use 1920x1080 on this display.
+  - SPS from the HW encoder has bitstream_restriction (num_reorder=0, max_dec_frame_buffering=1) but NO colour description (video_signal_type_present=0): check client colours; may need SPS injection later.
+- Remaining for 2.3: real Moonlight end-to-end test (pairing is done by the user via https://<pi>:47990), then measure CPU/latency (Phase 4).

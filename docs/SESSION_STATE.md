@@ -34,3 +34,5 @@ with *hardware* H.264 encoding via our own V4L2 M2M backend (own code, no third-
 - Next: Phase 2.2 (NEON BGRA->NV12, then patch 0001 wiring into video.cpp).
 - Pi has MCP (Tailfc895e): load via tool_search('start_process'); use interact_with_process (raw, empty input) to read output of running procs.
 - Phase 2.2 DONE: NEON BGRA->NV12 bit-exact, 3.1 ms/frame @1080p on Pi (docs/PHASE2_DESIGN.md s.10). Next: Phase 2.3 = patch 0001 wiring into video.cpp.
+- Phase 2.3: patch 0001 merged & CI-built (build-7); Sunshine on Pi finds h264_v4l2 encoder (probe passed). Installed build-7 .deb on the Pi; run manually (no systemd unit), config ~/.config/sunshine/sunshine.conf: encoder=v4l2, capture=wlr. Next: user pairs Moonlight -> end-to-end test.
+- NOTE: token in chat is temporary (user revokes after work); never write it into the repo.
