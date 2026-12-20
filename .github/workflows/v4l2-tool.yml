@@ -18,6 +18,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - name: Install libgbm-dev (for gbm_map_test)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libgbm-dev
       - name: Build v4l2enc_test (native arm64, libstdc++ static so it runs on trixie)
         run: |
           mkdir -p out
@@ -26,6 +28,10 @@ jobs:
           g++ -std=c++17 -O2 -Wall -Wextra -static-libstdc++ -static-libgcc -pthread \
               tools/conv_bench.cpp src/v4l2/bgra_to_nv12.cpp -o out/conv_bench
           ls -la out
+      - name: Build gbm_map_test
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra -static-libstdc++ -static-libgcc \
+              tools/gbm_map_test.cpp src/v4l2/bgra_to_nv12.cpp -o out/gbm_map_test -lgbm
       - name: SPS patcher self-test
         run: |
           g++ -std=c++17 -O2 -Wall -Wextra tools/sps_test.cpp src/v4l2/sps_vui.cpp -o out/sps_test
@@ -37,6 +43,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="v4l2enc-${{ github.run_number }}"
-          gh release create "$tag" out/v4l2enc_test out/conv_bench --repo "$GITHUB_REPOSITORY" --prerelease \
+          gh release create "$tag" out/v4l2enc_test out/conv_bench out/gbm_map_test --repo "$GITHUB_REPOSITORY" --prerelease \
             --title "$tag (v4l2 encoder test tool)" \
             --notes "Built from ${GITHUB_SHA}. Usage: see tools/v4l2enc_test.cpp header."
