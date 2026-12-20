@@ -17,7 +17,7 @@ index 485e419..ca6684c 100644
  if(${SUNSHINE_BUILD_APPIMAGE})
      # use relative assets path for AppImage
 diff --git a/src/video.cpp b/src/video.cpp
-index 843a19a..cd5a1e7 100644
+index 843a19a..2f49e66 100644
 --- a/src/video.cpp
 +++ b/src/video.cpp
 @@ -35,6 +35,9 @@ extern "C" {
@@ -92,21 +92,21 @@ index 843a19a..cd5a1e7 100644
  
 +#if defined(__linux__)
 +  /**
-+   * @brief Encode one frame on the V4L2 hardware encoder and queue the resulting packet.
++   * @brief Submit one frame to the V4L2 hardware encoder. Finished packets are queued from the encoder's
++   *        receiver thread (the hardware pipelines frames, so we must not wait for each one).
 +   */
 +  int encode_v4l2(int64_t frame_nr, v4l2_encode_session_t &session, safe::mail_raw_t::queue_t<packet_t> &packets, void *channel_data, std::optional<std::chrono::steady_clock::time_point> frame_timestamp) {
-+    std::vector<uint8_t> data;
-+    bool idr = false;
-+    if (!session.encode_frame(frame_nr, data, idr) || data.empty()) {
-+      BOOST_LOG(error) << "V4L2 encoder returned no packet";
++    auto sink = [packets, channel_data](v4l2_encode_session_t::out_packet &&p) {
++      auto packet = std::make_unique<packet_raw_generic>(std::move(p.data), p.frame_nr, p.idr);
++      packet->channel_data = channel_data;
++      packet->frame_timestamp = p.timestamp;
++      packets->raise(std::move(packet));
++    };
++
++    if (!session.encode_frame(frame_nr, frame_timestamp, std::move(sink))) {
++      BOOST_LOG(error) << "V4L2 encoder failed to encode the frame";
 +      return -1;
 +    }
-+
-+    auto packet = std::make_unique<packet_raw_generic>(std::move(data), frame_nr, idr);
-+    packet->channel_data = channel_data;
-+    packet->frame_timestamp = frame_timestamp;
-+    packets->raise(std::move(packet));
-+
 +    return 0;
 +  }
 +#endif

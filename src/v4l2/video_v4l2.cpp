@@ -86,6 +86,10 @@ namespace video {
       colorspace.full_range ? v4l2enc::yuv_range::full : v4l2enc::yuv_range::limited
     );
 
+    s->rx_ = std::thread([raw = s.get()] {
+      raw->rx_loop();
+    });
+
     BOOST_LOG(info) << "v4l2: using "sv << s->enc_.device_path() << ", "sv << (s->firmware_csc_ ? "firmware RGB->YUV (BT.601)"sv : "NEON RGB->NV12"sv)
                     << ", "sv << cfg.width << 'x' << cfg.height << '@' << cfg.fps << ", "sv << cfg.bitrate_kbps << " kbps"sv;
     return s;
@@ -96,9 +100,21 @@ namespace video {
     inline double ms_between(clk::time_point a, clk::time_point b) {
       return std::chrono::duration<double, std::milli>(b - a).count();
     }
+    inline double round1(double v) {
+      return static_cast<int>(v * 10 + 0.5) / 10.0;
+    }
   }  // namespace
 
-  void v4l2_encode_session_t::note_stats() {
+  v4l2_encode_session_t::~v4l2_encode_session_t() {
+    stop_ = true;
+    cv_.notify_all();
+    if (rx_.joinable()) {
+      rx_.join();
+    }
+    enc_.close();
+  }
+
+  void v4l2_encode_session_t::note_stats_locked() {
     auto now = clk::now();
     double secs = std::chrono::duration<double>(now - stat_.since).count();
     if (secs < 5.0 || stat_.frames == 0) {
@@ -106,18 +122,16 @@ namespace video {
     }
     const double n = static_cast<double>(stat_.frames);
     BOOST_LOG(debug) << "v4l2 stats: "sv << stat_.frames << " frames, "sv << static_cast<int>(n / secs + 0.5) << " fps | capture->convert wait avg/max "sv
-                     << static_cast<int>(stat_.cap_wait_sum / n * 10) / 10.0 << '/' << static_cast<int>(stat_.cap_wait_max * 10) / 10.0
-                     << " ms | convert "sv << static_cast<int>(stat_.conv_sum / n * 10) / 10.0 << '/' << static_cast<int>(stat_.conv_max * 10) / 10.0
-                     << " ms | encode (submit->packet) "sv << static_cast<int>(stat_.enc_sum / n * 10) / 10.0 << '/' << static_cast<int>(stat_.enc_max * 10) / 10.0 << " ms"sv;
+                     << round1(stat_.cap_wait_sum / n) << '/' << round1(stat_.cap_wait_max) << " ms | convert "sv
+                     << round1(stat_.conv_sum / n) << '/' << round1(stat_.conv_max) << " ms | encode (submit->packet) "sv
+                     << round1(stat_.enc_sum / n) << '/' << round1(stat_.enc_max) << " ms"sv;
     stat_ = stat_t {};
   }
 
   int v4l2_encode_session_t::convert(platf::img_t &img) {
     const auto t_start = clk::now();
-    if (img.frame_timestamp) {
-      double w = ms_between(*img.frame_timestamp, t_start);
-      stat_.cap_wait_sum += w;
-      stat_.cap_wait_max = std::max(stat_.cap_wait_max, w);
+    if (failed_) {
+      return -1;
     }
     if (img.width != width_ || img.height != height_ || img.pixel_pitch != 4 || !img.data) {
       if (!size_error_logged_) {
@@ -145,13 +159,23 @@ namespace video {
     } else {
       v4l2enc::bgra_to_nv12(img.data, static_cast<size_t>(img.row_pitch), dst, layout.stride, static_cast<int>(layout.y_rows), width_, height_, coeffs_);
     }
-    double c = ms_between(t_start, clk::now());
-    stat_.conv_sum += c;
-    stat_.conv_max = std::max(stat_.conv_max, c);
+
+    double conv = ms_between(t_start, clk::now());
+    std::lock_guard<std::mutex> lk(stat_m_);
+    if (img.frame_timestamp) {
+      double w = ms_between(*img.frame_timestamp, t_start);
+      stat_.cap_wait_sum += w;
+      stat_.cap_wait_max = std::max(stat_.cap_wait_max, w);
+    }
+    stat_.conv_sum += conv;
+    stat_.conv_max = std::max(stat_.conv_max, conv);
     return 0;
   }
 
-  bool v4l2_encode_session_t::encode_frame(int64_t frame_nr, std::vector<uint8_t> &data, bool &idr) {
+  bool v4l2_encode_session_t::encode_frame(int64_t frame_nr, std::optional<time_point_t> frame_timestamp, sink_t sink) {
+    if (failed_) {
+      return false;
+    }
     std::string err;
     // Returns the buffer filled by convert(), or a fresh one if convert() was not called since the last submit.
     if (!enc_.acquire_input(1000, err)) {
@@ -162,30 +186,90 @@ namespace video {
       enc_.request_idr();
       force_idr_ = false;
     }
-    const auto t_submit = clk::now();
+    {
+      // Register before submitting so the receiver thread can always find the frame.
+      std::lock_guard<std::mutex> lk(m_);
+      inflight_.push_back({frame_nr, frame_timestamp, std::move(sink), clk::now()});
+    }
     if (!enc_.submit(enc_.layout().size, static_cast<uint64_t>(frame_nr), err)) {
       BOOST_LOG(error) << "v4l2: submit failed: "sv << err;
+      std::lock_guard<std::mutex> lk(m_);
+      inflight_.pop_back();
       return false;
     }
 
-    v4l2enc::packet pkt;
-    auto r = enc_.receive(pkt, 1000, err);
-    if (r != v4l2enc::encoder::rx::ok) {
-      BOOST_LOG(error) << "v4l2: no packet from hardware encoder ("sv << (r == v4l2enc::encoder::rx::timeout ? "timeout"sv : err) << ')';
-      return false;
+    // Startup: Sunshine's probe needs the first packet to exist when encode() returns.
+    std::unique_lock<std::mutex> lk(m_);
+    if (!first_packet_) {
+      if (!cv_.wait_for(lk, std::chrono::milliseconds(1500), [&] {
+            return first_packet_ || failed_ || stop_;
+          })) {
+        BOOST_LOG(error) << "v4l2: no packet from hardware encoder within 1.5 s"sv;
+        return false;
+      }
     }
-    data = std::move(pkt.data);
-    idr = pkt.keyframe;
-    if (idr) {
-      // Add the colour description clients need (the firmware writes none) to every SPS we send.
-      v4l2enc::set_sps_colour(data, full_range_, sps_primaries_, sps_transfer_, sps_matrix_);
+    return !failed_;
+  }
+
+  void v4l2_encode_session_t::rx_loop() {
+    while (!stop_) {
+      v4l2enc::packet pkt;
+      std::string err;
+      auto r = enc_.receive(pkt, 20, err);
+      if (r == v4l2enc::encoder::rx::timeout) {
+        continue;
+      }
+      if (r == v4l2enc::encoder::rx::error) {
+        if (!stop_) {
+          BOOST_LOG(error) << "v4l2: receive failed: "sv << err;
+        }
+        failed_ = true;
+        cv_.notify_all();
+        return;
+      }
+
+      const auto now = clk::now();
+      std::optional<inflight_t> f;
+      {
+        std::lock_guard<std::mutex> lk(m_);
+        for (auto it = inflight_.begin(); it != inflight_.end(); ++it) {
+          if (static_cast<uint64_t>(it->frame_nr) == pkt.pts_us) {
+            f = std::move(*it);
+            inflight_.erase(it);
+            break;
+          }
+        }
+      }
+      if (!f) {
+        continue;  // packet for a frame we no longer track (e.g. after a failed submit)
+      }
+
+      out_packet out;
+      out.data = std::move(pkt.data);
+      out.frame_nr = f->frame_nr;
+      out.idr = pkt.keyframe;
+      out.timestamp = f->timestamp;
+      if (out.idr) {
+        // Add the colour description clients need (the firmware writes none) to every SPS we send.
+        v4l2enc::set_sps_colour(out.data, full_range_, sps_primaries_, sps_transfer_, sps_matrix_);
+      }
+      {
+        double e = ms_between(f->submitted, now);
+        std::lock_guard<std::mutex> lk(stat_m_);
+        stat_.enc_sum += e;
+        stat_.enc_max = std::max(stat_.enc_max, e);
+        ++stat_.frames;
+        note_stats_locked();
+      }
+      if (f->sink) {
+        f->sink(std::move(out));
+      }
+      {
+        std::lock_guard<std::mutex> lk(m_);
+        first_packet_ = true;
+      }
+      cv_.notify_all();
     }
-    double e = ms_between(t_submit, clk::now());
-    stat_.enc_sum += e;
-    stat_.enc_max = std::max(stat_.enc_max, e);
-    ++stat_.frames;
-    note_stats();
-    return true;
   }
 
 }  // namespace video

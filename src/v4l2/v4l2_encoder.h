@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <mutex>
 #include <set>
 #include <string>
 #include <vector>
@@ -79,6 +80,7 @@ namespace v4l2enc {
       return describe_;
     }
 
+    /// Thread model: one thread may call acquire_input()/submit()/request_idr(), another may call receive().
     /// Returns a writable mmap'd input buffer (size = layout().size), waiting up to timeout_ms for a free one.
     /// nullptr on timeout/error. Must be followed by submit() before the next acquire().
     uint8_t *acquire_input(int timeout_ms, std::string &err);
@@ -109,7 +111,10 @@ namespace v4l2enc {
     bool try_clamped_ctrl(uint32_t id, int32_t value, const char *name, std::string &err);
     bool setup_queue(bool output, int count, std::string &err);
     bool queue_capture(unsigned index, std::string &err);
-    bool pump(int timeout_ms, std::string &err);  ///< poll + dequeue whatever is ready on both queues
+    /// poll(events) then dequeue whatever is ready on both queues. Thread-safe (poll runs unlocked).
+    /// Use POLLIN for "packet ready"; POLLOUT only when waiting for a free input buffer (POLLOUT is
+    /// level-triggered while free buffers exist and would spin).
+    bool pump(int timeout_ms, short events, std::string &err);
     static bool probe_device(const std::string &path, input_format fmt, bool &mplane);
 
     int fd_ = -1;
@@ -122,6 +127,7 @@ namespace v4l2enc {
     std::vector<buf> in_bufs_;
     std::vector<buf> cap_bufs_;
     std::deque<packet> ready_;
+    std::mutex mtx_;  ///< guards buffer bookkeeping + ready_ (producer thread vs packet-receiver thread)
   };
 
 }  // namespace v4l2enc

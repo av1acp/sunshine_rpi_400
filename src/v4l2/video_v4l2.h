@@ -9,8 +9,15 @@
 #include "sps_vui.h"
 #include "v4l2_encoder.h"
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <functional>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <thread>
 #include <vector>
 
 namespace video {
@@ -43,11 +50,24 @@ namespace video {
    */
   class v4l2_encode_session_t: public encode_session_t {
   public:
+    using time_point_t = std::chrono::steady_clock::time_point;
+
+    /// One finished frame, handed to the sink given to encode_frame().
+    struct out_packet {
+      std::vector<uint8_t> data;
+      int64_t frame_nr = 0;
+      bool idr = false;
+      std::optional<time_point_t> timestamp;  ///< capture timestamp of this frame
+    };
+    using sink_t = std::function<void(out_packet &&)>;
+
     /**
      * @brief Open and configure the hardware encoder for the stream.
      * @return Session, or nullptr when the stream/hardware combination is unsupported.
      */
     static std::unique_ptr<v4l2_encode_session_t> create(const config_t &config, const sunshine_colorspace_t &colorspace);
+
+    ~v4l2_encode_session_t() override;
 
     int convert(platf::img_t &img) override;
 
@@ -65,12 +85,24 @@ namespace video {
     }
 
     /**
-     * @brief Submit the converted frame and wait for its encoded packet.
+     * @brief Submit the converted frame to the hardware. Returns as soon as the frame is queued; the finished
+     *        packet is delivered to `sink` from the receiver thread (the hardware pipelines ~2 frames, so waiting
+     *        for each packet would cap throughput at ~45 fps @1080p). Only the very first call waits for the
+     *        first packet, because Sunshine's encoder probe expects one right after encode().
      */
-    bool encode_frame(int64_t frame_nr, std::vector<uint8_t> &data, bool &idr);
+    bool encode_frame(int64_t frame_nr, std::optional<time_point_t> frame_timestamp, sink_t sink);
 
   private:
     v4l2_encode_session_t() = default;
+    void rx_loop();
+    void note_stats_locked();
+
+    struct inflight_t {
+      int64_t frame_nr;
+      std::optional<time_point_t> timestamp;
+      sink_t sink;
+      time_point_t submitted;
+    };
 
     v4l2enc::encoder enc_;
     v4l2enc::yuv_coeffs coeffs_ {};
@@ -84,15 +116,24 @@ namespace video {
     bool full_range_ = false;
     uint8_t sps_primaries_ = 1, sps_transfer_ = 1, sps_matrix_ = 1;
 
-    // Debug timing statistics (logged every few seconds at debug level).
+    // Receiver thread + in-flight frames.
+    std::thread rx_;
+    std::atomic<bool> stop_ {false};
+    std::atomic<bool> failed_ {false};
+    std::mutex m_;
+    std::condition_variable cv_;
+    std::deque<inflight_t> inflight_;
+    bool first_packet_ = false;
+
+    // Debug timing statistics (logged every few seconds at debug level), guarded by stat_m_.
     struct stat_t {
       uint64_t frames = 0;
       double cap_wait_sum = 0, cap_wait_max = 0;  ///< capture timestamp -> start of convert()
       double conv_sum = 0, conv_max = 0;  ///< convert() duration
       double enc_sum = 0, enc_max = 0;  ///< submit -> packet from hardware
-      std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
+      time_point_t since = std::chrono::steady_clock::now();
     } stat_;
-    void note_stats();
+    std::mutex stat_m_;
   };
 
 }  // namespace video

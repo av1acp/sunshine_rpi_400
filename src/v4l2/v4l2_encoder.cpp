@@ -468,8 +468,8 @@ if (!skipped("mode")) {
     idr_pending_ = false;
   }
 
-  bool encoder::pump(int timeout_ms, std::string &err) {
-    pollfd pfd {fd_, POLLIN | POLLOUT | POLLPRI, 0};
+  bool encoder::pump(int timeout_ms, short events, std::string &err) {
+    pollfd pfd {fd_, events, 0};
     int r;
     do {
       r = ::poll(&pfd, 1, timeout_ms);
@@ -478,6 +478,7 @@ if (!skipped("mode")) {
       err = errno_str("poll");
       return false;
     }
+    std::lock_guard<std::mutex> lk(mtx_);
     // OUTPUT: reclaim consumed input buffers
     for (;;) {
       v4l2_buffer b {};
@@ -537,15 +538,18 @@ if (!skipped("mode")) {
       err = "encoder not open";
       return nullptr;
     }
-    if (cur_input_ >= 0) {
-      return static_cast<uint8_t *>(in_bufs_[cur_input_].ptr);
-    }
     int waited = 0;
     for (;;) {
-      for (size_t i = 0; i < in_bufs_.size(); ++i) {
-        if (!in_bufs_[i].queued) {
-          cur_input_ = static_cast<int>(i);
-          return static_cast<uint8_t *>(in_bufs_[i].ptr);
+      {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (cur_input_ >= 0) {
+          return static_cast<uint8_t *>(in_bufs_[cur_input_].ptr);
+        }
+        for (size_t i = 0; i < in_bufs_.size(); ++i) {
+          if (!in_bufs_[i].queued) {
+            cur_input_ = static_cast<int>(i);
+            return static_cast<uint8_t *>(in_bufs_[i].ptr);
+          }
         }
       }
       if (waited >= timeout_ms) {
@@ -553,7 +557,8 @@ if (!skipped("mode")) {
         return nullptr;
       }
       int step = std::min(10, timeout_ms - waited);
-      if (!pump(step, err)) {
+      // All input buffers are queued here, so POLLOUT only fires when the encoder returns one.
+      if (!pump(step, POLLOUT | POLLPRI, err)) {
         return nullptr;
       }
       waited += step;
@@ -561,6 +566,7 @@ if (!skipped("mode")) {
   }
 
   bool encoder::submit(size_t bytes_used, uint64_t pts_us, std::string &err) {
+    std::lock_guard<std::mutex> lk(mtx_);
     if (cur_input_ < 0) {
       err = "submit() without acquire_input()";
       return false;
@@ -602,22 +608,22 @@ if (!skipped("mode")) {
     }
     int waited = 0;
     for (;;) {
-      if (!ready_.empty()) {
-        out = std::move(ready_.front());
-        ready_.pop_front();
-        return rx::ok;
+      {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (!ready_.empty()) {
+          out = std::move(ready_.front());
+          ready_.pop_front();
+          return rx::ok;
+        }
       }
-      int step = std::min(5, std::max(0, timeout_ms - waited));
-      if (!pump(step, err)) {
-        return rx::error;
-      }
-      if (!ready_.empty()) {
-        continue;
-      }
-      waited += std::max(step, 1);
       if (waited > timeout_ms) {
         return rx::timeout;
       }
+      int step = std::min(5, std::max(0, timeout_ms - waited));
+      if (!pump(step, POLLIN | POLLPRI, err)) {
+        return rx::error;
+      }
+      waited += std::max(step, 1);
     }
   }
 
