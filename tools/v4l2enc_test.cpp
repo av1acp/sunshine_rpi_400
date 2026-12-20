@@ -2,7 +2,9 @@
 //   ./v4l2enc_test --w 1920 --h 1080 --fps 60 --frames 300 --kbps 15000 --fmt bgr4 --out /tmp/t.h264
 // Options: --dev PATH  --fmt nv12|bgr4|bgr3  --color RRGGBB (solid colour, for colour-matrix check)
 //          --skip a,b,..  (debug: fps,colorspace,gop,repseq,profile,level,bitrate,mode,capsize)  --cap-first  --bisect
+//          --sync (submit then wait for the packet: true per-frame encode latency)  --sps 709|601 (patch SPS colour info)
 //          --idr-every N  --bitrate-at N:KBPS  --realtime (pace at --fps)  --info (only print device info)
+#include "../src/v4l2/sps_vui.h"
 #include "../src/v4l2/v4l2_encoder.h"
 
 #include <algorithm>
@@ -97,7 +99,8 @@ static void fill_frame(uint8_t *dst, const config &c, const input_layout &L, int
 int main(int argc, char **argv) {
   config cfg;
   int frames = 120, idr_every = 0, br_at = -1, br_to = 0;
-  bool solid = false, realtime = false, info_only = false, bisect = false;
+  bool solid = false, realtime = false, info_only = false, bisect = false, sync = false;
+  int sps_mode = 0;
   int cr = 0, cg = 0, cb = 0;
   std::string out_path;
   for (int i = 1; i < argc; ++i) {
@@ -114,6 +117,8 @@ int main(int argc, char **argv) {
     else if (a == "--realtime") realtime = true;
     else if (a == "--info") info_only = true;
     else if (a == "--cap-first") cfg.cap_first = true;
+    else if (a == "--sync") sync = true;
+    else if (a == "--sps") sps_mode = atoi(next().c_str());
     else if (a == "--gop") cfg.gop = atoi(next().c_str());
     else if (a == "--level") cfg.h264_level = atoi(next().c_str());
     else if (a == "--fps-queue") cfg.fps_queue = atoi(next().c_str());
@@ -225,6 +230,7 @@ int main(int argc, char **argv) {
         auto n = scan_nals(p.data);
         printf("first packet: %zu bytes, keyframe=%d, NALs=%d (SPS=%d PPS=%d IDR=%d)\n", p.data.size(), p.keyframe, n.count, n.sps, n.pps, n.idr);
       }
+      if (sps_mode && p.keyframe) set_sps_colour(p.data, false, sps_mode == 601 ? 6 : 1, sps_mode == 601 ? 6 : 1, sps_mode == 601 ? 6 : 1);
       total_bytes += p.data.size();
       got++;
       if (fo) fwrite(p.data.data(), 1, p.data.size(), fo);
@@ -252,7 +258,9 @@ int main(int argc, char **argv) {
       return 1;
     }
     sent++;
-    if (!drain(0)) return 1;
+    if (sync) {
+      for (int w = 0; w < 500 && got < uint64_t(sent); ++w) if (!drain(2)) return 1;
+    } else if (!drain(0)) return 1;
   }
   // wait for remaining packets
   for (int w = 0; w < 200 && got < uint64_t(sent); ++w) {

@@ -2,6 +2,7 @@
 
 #include "../logging.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -73,6 +74,13 @@ namespace video {
       return nullptr;
     }
 
+    s->full_range_ = colorspace.full_range;
+    if (colorspace.colorspace == colorspace_e::rec601) {
+      s->sps_primaries_ = s->sps_transfer_ = s->sps_matrix_ = 6;  // SMPTE 170M
+    } else {
+      s->sps_primaries_ = s->sps_transfer_ = s->sps_matrix_ = 1;  // BT.709
+    }
+
     s->coeffs_ = v4l2enc::coeffs_for(
       colorspace.colorspace == colorspace_e::rec601 ? v4l2enc::yuv_matrix::bt601 : v4l2enc::yuv_matrix::bt709,
       colorspace.full_range ? v4l2enc::yuv_range::full : v4l2enc::yuv_range::limited
@@ -83,7 +91,34 @@ namespace video {
     return s;
   }
 
+  namespace {
+    using clk = std::chrono::steady_clock;
+    inline double ms_between(clk::time_point a, clk::time_point b) {
+      return std::chrono::duration<double, std::milli>(b - a).count();
+    }
+  }  // namespace
+
+  void v4l2_encode_session_t::note_stats() {
+    auto now = clk::now();
+    double secs = std::chrono::duration<double>(now - stat_.since).count();
+    if (secs < 5.0 || stat_.frames == 0) {
+      return;
+    }
+    const double n = static_cast<double>(stat_.frames);
+    BOOST_LOG(debug) << "v4l2 stats: "sv << stat_.frames << " frames, "sv << static_cast<int>(n / secs + 0.5) << " fps | capture->convert wait avg/max "sv
+                     << static_cast<int>(stat_.cap_wait_sum / n * 10) / 10.0 << '/' << static_cast<int>(stat_.cap_wait_max * 10) / 10.0
+                     << " ms | convert "sv << static_cast<int>(stat_.conv_sum / n * 10) / 10.0 << '/' << static_cast<int>(stat_.conv_max * 10) / 10.0
+                     << " ms | encode (submit->packet) "sv << static_cast<int>(stat_.enc_sum / n * 10) / 10.0 << '/' << static_cast<int>(stat_.enc_max * 10) / 10.0 << " ms"sv;
+    stat_ = stat_t {};
+  }
+
   int v4l2_encode_session_t::convert(platf::img_t &img) {
+    const auto t_start = clk::now();
+    if (img.frame_timestamp) {
+      double w = ms_between(*img.frame_timestamp, t_start);
+      stat_.cap_wait_sum += w;
+      stat_.cap_wait_max = std::max(stat_.cap_wait_max, w);
+    }
     if (img.width != width_ || img.height != height_ || img.pixel_pitch != 4 || !img.data) {
       if (!size_error_logged_) {
         size_error_logged_ = true;
@@ -110,6 +145,9 @@ namespace video {
     } else {
       v4l2enc::bgra_to_nv12(img.data, static_cast<size_t>(img.row_pitch), dst, layout.stride, static_cast<int>(layout.y_rows), width_, height_, coeffs_);
     }
+    double c = ms_between(t_start, clk::now());
+    stat_.conv_sum += c;
+    stat_.conv_max = std::max(stat_.conv_max, c);
     return 0;
   }
 
@@ -124,6 +162,7 @@ namespace video {
       enc_.request_idr();
       force_idr_ = false;
     }
+    const auto t_submit = clk::now();
     if (!enc_.submit(enc_.layout().size, static_cast<uint64_t>(frame_nr), err)) {
       BOOST_LOG(error) << "v4l2: submit failed: "sv << err;
       return false;
@@ -137,6 +176,15 @@ namespace video {
     }
     data = std::move(pkt.data);
     idr = pkt.keyframe;
+    if (idr) {
+      // Add the colour description clients need (the firmware writes none) to every SPS we send.
+      v4l2enc::set_sps_colour(data, full_range_, sps_primaries_, sps_transfer_, sps_matrix_);
+    }
+    double e = ms_between(t_submit, clk::now());
+    stat_.enc_sum += e;
+    stat_.enc_max = std::max(stat_.enc_max, e);
+    ++stat_.frames;
+    note_stats();
     return true;
   }
 

@@ -6,8 +6,10 @@
 #include "../video.h"
 #include "../video_colorspace.h"
 #include "bgra_to_nv12.h"
+#include "sps_vui.h"
 #include "v4l2_encoder.h"
 
+#include <chrono>
 #include <memory>
 #include <vector>
 
@@ -77,6 +79,20 @@ namespace video {
     bool firmware_csc_ = false;  ///< true: feed RGBA to the firmware (BT.601 limited), false: NEON -> NV12
     bool force_idr_ = false;
     bool size_error_logged_ = false;
+
+    // Colour description written into the SPS VUI (the hardware encoder emits none).
+    bool full_range_ = false;
+    uint8_t sps_primaries_ = 1, sps_transfer_ = 1, sps_matrix_ = 1;
+
+    // Debug timing statistics (logged every few seconds at debug level).
+    struct stat_t {
+      uint64_t frames = 0;
+      double cap_wait_sum = 0, cap_wait_max = 0;  ///< capture timestamp -> start of convert()
+      double conv_sum = 0, conv_max = 0;  ///< convert() duration
+      double enc_sum = 0, enc_max = 0;  ///< submit -> packet from hardware
+      std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
+    } stat_;
+    void note_stats();
   };
 
 }  // namespace video
