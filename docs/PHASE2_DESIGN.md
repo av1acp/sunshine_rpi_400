@@ -95,3 +95,19 @@ Device layer `src/v4l2/v4l2_encoder.{h,cpp}` + `tools/v4l2enc_test.cpp` work. Fi
   - Captured frame size must equal stream size (no scaling yet): convert() logs an error and fails otherwise -> client must use 1920x1080 on this display.
   - SPS from the HW encoder has bitstream_restriction (num_reorder=0, max_dec_frame_buffering=1) but NO colour description (video_signal_type_present=0): check client colours; may need SPS injection later.
 - Remaining for 2.3: real Moonlight end-to-end test (pairing is done by the user via https://<pi>:47990), then measure CPU/latency (Phase 4).
+
+## 13. Phase 2.3 field results (real Moonlight stream, Pi 400, Android client over Wi-Fi) and the latency analysis
+First end-to-end stream works (1080p60 request, picture + colours ok after SPS colour injection, see s.8/9). Smoothness was poor. Measured:
+- Encoder is NOT the bottleneck: hardware ~20-21 ms submit->packet, pipelined; our convert ~3-5 ms (NEON). Sync-per-frame design capped fps (~45 @1080p) -> replaced by async receiver thread (build-10).
+- Whole machine CPU-saturated while streaming YouTube in Brave: idle avg 6.8% (min 0.6%) of 4 cores. Brave ~160-170% (VP9 software decode; YouTube stats showed 1029/2572 frames dropped by Brave itself), Sunshine ~95%:
+  `video::capture` 48% (!), audio::encode 16%, pipewire/pulse ~30%, session::video 10%, labwc 17%.
+- Why capture is expensive: this Sunshine's `wlr_ram_t` captures via **DMA-BUF -> EGL import -> glGetTextureSubImage readback** (src/platform/linux/wlgrab.cpp). Sunshine allocates the GBM BO itself (`gbm_bo_create_with_modifiers2(..., GBM_BO_USE_RENDERING)` in wayland.cpp) -> on this Pi the modifier is Broadcom UIF (0x700000000000006, tiled), so the CPU cannot read it directly. ~17 ms CPU per captured frame.
+- `gbm_map_test` (tools/): `GBM_BO_USE_LINEAR` works (modifier 0x0) BUT CPU reads of a mapped GBM dma-buf are slow: ~13 ms per 1080p frame (600 MB/s, write-combined mapping). So "mmap + NEON convert" only saves ~20% vs GL readback. Not worth it alone.
+- Renicing Sunshine threads to -10 (CAP_SYS_NICE cap exists but Sunshine logs it cannot use it): small improvement only. Wi-Fi power save was ON (disabled at runtime with `iw dev wlan0 set power_save off`; resets on reboot). Pi uses wlan0 2.4 GHz (ch 11), eth0 down.
+- Sunshine's "Frame processing latency" (75-300 ms) includes waiting for the next damaged frame (capture timestamp is taken when the capture cycle starts), so it overstates real lag; use Moonlight's overlay for true host/network/decode numbers.
+- Pi state: CMA total 512 MB but only ~22 MB free during desktop use (dma_heap: linux,cma / vidbuf_cached / system; user pi is in group video).
+
+### Options to reduce CPU (not implemented yet)
+A. Quick, no code: lower the Pi desktop to 1280x720 (readback/convert cost /2.25) and stream 720p; test with a light workload (no VP9 video).
+B. True zero-copy: Sunshine allocates LINEAR XRGB8888 buffers from the CMA dma-heap (contiguous), passes them to the compositor through zwp_linux_dmabuf (screencopy target), and hands the same fds to the V4L2 encoder as `V4L2_MEMORY_DMABUF` OUTPUT buffers (AB24; firmware RGB->YUV is BT.601 -> declare matrix 601 in the SPS we already patch). CPU never touches pixels. Needs: CMA enlarged (`dtoverlay=vc4-kms-v3d,cma-<N>` in config.txt + reboot), a feasibility test that the encoder imports heap buffers and that labwc renders into them, ring of >= in-flight buffers, new capture plumbing in wlgrab/wayland.cpp.
+C. Reduce audio cost (Opus + pipewire ~45% of a core): option to disable/lower audio.
