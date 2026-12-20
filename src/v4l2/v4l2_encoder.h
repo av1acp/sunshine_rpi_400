@@ -34,6 +34,8 @@ namespace v4l2enc {
     int h264_level = -1;  ///< V4L2_MPEG_VIDEO_H264_LEVEL_*; -1 = 4.0
     int qp_min = -1;  ///< -1 = leave driver default
     int qp_max = -1;
+    bool dmabuf_input = false;  ///< allocate input buffers from a CMA dma-heap and queue them as V4L2_MEMORY_DMABUF
+    std::string dma_heap;  ///< heap node for dmabuf_input; empty = try vidbuf_cached, then linux,cma
     std::set<std::string> skip;  ///< debugging: fps,colorspace,gop,repseq,profile,level,bitrate,mode,capsize
     int fps_queue = 0;  ///< debugging: S_PARM target 0=OUTPUT 1=CAPTURE 2=both
     bool cap_first = false;  ///< debugging: STREAMON(CAPTURE) before STREAMON(OUTPUT)
@@ -66,6 +68,13 @@ namespace v4l2enc {
       return fd_ >= 0;
     }
 
+    /// dmabuf_input mode: fd of input buffer i (for exporting to a producer such as a compositor/GPU).
+    int input_fd(size_t i) const {
+      return i < in_fds_.size() ? in_fds_[i] : -1;
+    }
+    size_t input_count() const {
+      return in_bufs_.size();
+    }
     const std::string &device_path() const {
       return dev_path_;
     }
@@ -110,6 +119,7 @@ namespace v4l2enc {
     bool set_ctrl(uint32_t id, int32_t value);
     bool try_clamped_ctrl(uint32_t id, int32_t value, const char *name, std::string &err);
     bool setup_queue(bool output, int count, std::string &err);
+    bool alloc_heap_buffers(int count, std::string &err);
     bool queue_capture(unsigned index, std::string &err);
     /// poll(events) then dequeue whatever is ready on both queues. Thread-safe (poll runs unlocked).
     /// Use POLLIN for "packet ready"; POLLOUT only when waiting for a free input buffer (POLLOUT is
@@ -118,6 +128,7 @@ namespace v4l2enc {
     static bool probe_device(const std::string &path, input_format fmt, bool &mplane);
 
     int fd_ = -1;
+    std::string heap_path_;
     bool mplane_ = true;
     bool idr_pending_ = false;
     int cur_input_ = -1;
@@ -125,6 +136,8 @@ namespace v4l2enc {
     std::string describe_;
     input_layout layout_;
     std::vector<buf> in_bufs_;
+    std::vector<int> in_fds_;  ///< dma-heap fds backing in_bufs_ (dmabuf_input mode)
+    bool dmabuf_in_ = false;
     std::vector<buf> cap_bufs_;
     std::deque<packet> ready_;
     std::mutex mtx_;  ///< guards buffer bookkeeping + ready_ (producer thread vs packet-receiver thread)

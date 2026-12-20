@@ -6,6 +6,8 @@
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <linux/dma-buf.h>
+#include <linux/dma-heap.h>
 #include <linux/videodev2.h>
 #include <poll.h>
 #include <sstream>
@@ -153,8 +155,74 @@ namespace v4l2enc {
     return true;
   }
 
+  namespace {
+    // CPU cache maintenance for dma-heap buffers we fill from the CPU (cached CMA heap).
+    void cpu_sync(int fd, uint64_t flags) {
+      dma_buf_sync s {flags};
+      ::ioctl(fd, DMA_BUF_IOCTL_SYNC, &s);
+    }
+  }  // namespace
+
+  bool encoder::alloc_heap_buffers(int count, std::string &err) {
+    // Buffers must be physically contiguous for the VPU: use the CMA heap.
+    const char *candidates[] = {"/dev/dma_heap/vidbuf_cached", "/dev/dma_heap/linux,cma", "/dev/dma_heap/default_cma_region"};
+    int heap = -1;
+    std::string used;
+    if (!heap_path_.empty()) {
+      heap = ::open(heap_path_.c_str(), O_RDWR | O_CLOEXEC);
+      used = heap_path_;
+    } else {
+      for (auto *c : candidates) {
+        heap = ::open(c, O_RDWR | O_CLOEXEC);
+        if (heap >= 0) {
+          used = c;
+          break;
+        }
+      }
+    }
+    if (heap < 0) {
+      err = "cannot open a CMA dma-heap (/dev/dma_heap/*): " + std::string(std::strerror(errno));
+      return false;
+    }
+    in_bufs_.assign(count, {});
+    in_fds_.assign(count, -1);
+    for (int i = 0; i < count; ++i) {
+      dma_heap_allocation_data a {};
+      a.len = layout_.size;
+      a.fd_flags = O_RDWR | O_CLOEXEC;
+      if (::ioctl(heap, DMA_HEAP_IOCTL_ALLOC, &a) != 0) {
+        err = "DMA_HEAP_IOCTL_ALLOC(" + std::to_string(layout_.size) + " bytes, buffer " + std::to_string(i) + ") on " + used + ": " + std::strerror(errno);
+        ::close(heap);
+        return false;
+      }
+      in_fds_[i] = static_cast<int>(a.fd);
+      void *p = ::mmap(nullptr, layout_.size, PROT_READ | PROT_WRITE, MAP_SHARED, in_fds_[i], 0);
+      if (p == MAP_FAILED) {
+        err = errno_str("mmap(dma-heap buffer)");
+        ::close(heap);
+        return false;
+      }
+      in_bufs_[i].ptr = p;
+      in_bufs_[i].len = layout_.size;
+    }
+    ::close(heap);
+    describe_ += "input buffers: " + std::to_string(count) + " x " + std::to_string(layout_.size) + " bytes from " + used + " (DMABUF import)\n";
+    return true;
+  }
+
   bool encoder::setup_queue(bool output, int count, std::string &err) {
     uint32_t type = output ? out_type() : cap_type();
+    if (output && dmabuf_in_) {
+      v4l2_requestbuffers rb {};
+      rb.count = count;
+      rb.type = type;
+      rb.memory = V4L2_MEMORY_DMABUF;
+      if (!xioctl(VIDIOC_REQBUFS, &rb)) {
+        err = errno_str("REQBUFS(OUTPUT, DMABUF)");
+        return false;
+      }
+      return alloc_heap_buffers(static_cast<int>(rb.count), err);
+    }
     v4l2_requestbuffers rb {};
     rb.count = count;
     rb.type = type;
@@ -418,6 +486,8 @@ if (!skipped("mode")) {
       desc << "\n";
     }
 
+    dmabuf_in_ = cfg.dmabuf_input;
+    heap_path_ = cfg.dma_heap;
     // ---- buffers ----
     if (!setup_queue(true, cfg.num_input_buffers, err) || !setup_queue(false, cfg.num_output_buffers, err)) {
       std::string e = err;
@@ -459,6 +529,12 @@ if (!skipped("mode")) {
       }
       v->clear();
     }
+    for (int f : in_fds_) {
+      if (f >= 0) {
+        ::close(f);
+      }
+    }
+    in_fds_.clear();
     if (fd_ >= 0) {
       ::close(fd_);
       fd_ = -1;
@@ -484,7 +560,7 @@ if (!skipped("mode")) {
       v4l2_buffer b {};
       v4l2_plane planes[VIDEO_MAX_PLANES] {};
       b.type = out_type();
-      b.memory = V4L2_MEMORY_MMAP;
+      b.memory = dmabuf_in_ ? V4L2_MEMORY_DMABUF : V4L2_MEMORY_MMAP;
       if (mplane_) {
         b.m.planes = planes;
         b.length = VIDEO_MAX_PLANES;
@@ -548,6 +624,9 @@ if (!skipped("mode")) {
         for (size_t i = 0; i < in_bufs_.size(); ++i) {
           if (!in_bufs_[i].queued) {
             cur_input_ = static_cast<int>(i);
+            if (dmabuf_in_ && in_bufs_[i].ptr) {
+              cpu_sync(in_fds_[i], DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
+            }
             return static_cast<uint8_t *>(in_bufs_[i].ptr);
           }
         }
@@ -578,19 +657,30 @@ if (!skipped("mode")) {
       }
       idr_pending_ = false;
     }
+    if (dmabuf_in_ && in_bufs_[cur_input_].ptr) {
+      cpu_sync(in_fds_[cur_input_], DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);  // flush CPU writes before the VPU reads
+    }
     v4l2_buffer b {};
     v4l2_plane planes[VIDEO_MAX_PLANES] {};
     b.type = out_type();
-    b.memory = V4L2_MEMORY_MMAP;
+    b.memory = dmabuf_in_ ? V4L2_MEMORY_DMABUF : V4L2_MEMORY_MMAP;
     b.index = cur_input_;
     b.timestamp.tv_sec = pts_us / 1000000ull;
     b.timestamp.tv_usec = pts_us % 1000000ull;
     if (mplane_) {
       planes[0].bytesused = bytes_used;
+      if (dmabuf_in_) {
+        planes[0].m.fd = in_fds_[cur_input_];
+        planes[0].length = in_bufs_[cur_input_].len;
+      }
       b.m.planes = planes;
       b.length = 1;
     } else {
       b.bytesused = bytes_used;
+      if (dmabuf_in_) {
+        b.m.fd = in_fds_[cur_input_];
+        b.length = in_bufs_[cur_input_].len;
+      }
     }
     if (!xioctl(VIDIOC_QBUF, &b)) {
       err = errno_str("QBUF(OUTPUT)");

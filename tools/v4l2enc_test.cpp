@@ -3,6 +3,7 @@
 // Options: --dev PATH  --fmt nv12|bgr4|bgr3  --color RRGGBB (solid colour, for colour-matrix check)
 //          --skip a,b,..  (debug: fps,colorspace,gop,repseq,profile,level,bitrate,mode,capsize)  --cap-first  --bisect
 //          --sync (submit then wait for the packet: true per-frame encode latency)  --sps 709|601 (patch SPS colour info)
+//          --dmabuf [--heap PATH]  (input buffers from the CMA dma-heap, queued as V4L2 DMABUF: the zero-copy feasibility test)  --inbufs N
 //          --idr-every N  --bitrate-at N:KBPS  --realtime (pace at --fps)  --info (only print device info)
 #include "../src/v4l2/sps_vui.h"
 #include "../src/v4l2/v4l2_encoder.h"
@@ -117,6 +118,9 @@ int main(int argc, char **argv) {
     else if (a == "--realtime") realtime = true;
     else if (a == "--info") info_only = true;
     else if (a == "--cap-first") cfg.cap_first = true;
+    else if (a == "--dmabuf") cfg.dmabuf_input = true;
+    else if (a == "--heap") cfg.dma_heap = next();
+    else if (a == "--inbufs") cfg.num_input_buffers = atoi(next().c_str());
     else if (a == "--sync") sync = true;
     else if (a == "--sps") sps_mode = atoi(next().c_str());
     else if (a == "--gop") cfg.gop = atoi(next().c_str());
