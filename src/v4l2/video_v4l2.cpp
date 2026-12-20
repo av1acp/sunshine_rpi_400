@@ -48,6 +48,22 @@ namespace video {
     cfg.height = config.height;
     cfg.fps = config.framerate > 0 ? config.framerate : 60;
     cfg.bitrate_kbps = config.bitrate > 0 ? config.bitrate : 10000;
+
+    // Hardware limits (bcm2835-codec, H.264 level 4.2): 522240 macroblocks/s (1080p -> 64 fps) and 25 Mbps.
+    // Asking for more makes STREAMON fail, so clamp (frames above this rate are simply not encoded faster).
+    {
+      const long mbs_per_frame = static_cast<long>((cfg.width + 15) / 16) * ((cfg.height + 15) / 16);
+      const int max_fps = static_cast<int>(522240 / mbs_per_frame);
+      if (cfg.fps > max_fps) {
+        BOOST_LOG(warning) << "v4l2: client asked for "sv << cfg.fps << " fps at "sv << cfg.width << 'x' << cfg.height
+                           << "; the hardware encoder supports at most "sv << max_fps << " fps - use a lower frame rate in the client"sv;
+        cfg.fps = max_fps;
+      }
+      if (cfg.bitrate_kbps > 25000) {
+        BOOST_LOG(warning) << "v4l2: client asked for "sv << cfg.bitrate_kbps << " kbps; the hardware encoder supports at most 25000 kbps"sv;
+        cfg.bitrate_kbps = 25000;
+      }
+    }
     cfg.gop = 100000;  // effectively infinite; IDR frames are requested on demand
     cfg.in_fmt = s->firmware_csc_ ? v4l2enc::input_format::rgba32 : v4l2enc::input_format::nv12;
 
