@@ -6,6 +6,7 @@
 #include "../video.h"
 #include "../video_colorspace.h"
 #include "bgra_to_nv12.h"
+#include "dmabuf_pool.h"
 #include "sps_vui.h"
 #include "v4l2_encoder.h"
 
@@ -111,6 +112,8 @@ namespace video {
     bool firmware_csc_ = false;  ///< true: feed RGBA to the firmware (BT.601 limited), false: NEON -> NV12
     bool force_idr_ = false;
     bool size_error_logged_ = false;
+    bool zero_copy_ = false;  ///< frames arrive as CMA dma-bufs and go to the hardware without CPU copies
+    std::shared_ptr<v4l2zc::slot_ref> last_ref_;  ///< most recent captured frame (also reused for repeated frames)
 
     // Colour description written into the SPS VUI (the hardware encoder emits none).
     bool full_range_ = false;

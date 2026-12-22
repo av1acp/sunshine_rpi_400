@@ -41,6 +41,13 @@ namespace video {
     // (zero CPU colour work) when that is what the client negotiated, otherwise convert with NEON.
     s->firmware_csc_ = colorspace.colorspace == colorspace_e::rec601 && !colorspace.full_range && !std::getenv("SUNSHINE_V4L2_FORCE_NV12");
 
+    // Zero-copy: the Wayland capture renders into CMA dma-bufs which the hardware encoder reads directly.
+    // The firmware converts RGB->YUV itself (BT.601 limited), so the stream is declared as such below.
+    s->zero_copy_ = v4l2zc::pool::instance().requested();
+    if (s->zero_copy_) {
+      s->firmware_csc_ = true;
+    }
+
     v4l2enc::config cfg;
     if (const char *dev = std::getenv("SUNSHINE_V4L2_DEVICE")) {
       cfg.device = dev;
@@ -67,6 +74,7 @@ namespace video {
     }
     cfg.gop = 100000;  // effectively infinite; IDR frames are requested on demand
     cfg.in_fmt = s->firmware_csc_ ? v4l2enc::input_format::rgba32 : v4l2enc::input_format::nv12;
+    cfg.dmabuf_external = s->zero_copy_;
 
     std::string err;
     if (!s->enc_.open(cfg, err)) {
@@ -75,7 +83,10 @@ namespace video {
     }
 
     s->full_range_ = colorspace.full_range;
-    if (colorspace.colorspace == colorspace_e::rec601) {
+    if (s->zero_copy_) {
+      s->full_range_ = false;
+      s->sps_primaries_ = s->sps_transfer_ = s->sps_matrix_ = 6;  // what the firmware really produced: BT.601 limited
+    } else if (colorspace.colorspace == colorspace_e::rec601) {
       s->sps_primaries_ = s->sps_transfer_ = s->sps_matrix_ = 6;  // SMPTE 170M
     } else {
       s->sps_primaries_ = s->sps_transfer_ = s->sps_matrix_ = 1;  // BT.709
@@ -86,11 +97,20 @@ namespace video {
       colorspace.full_range ? v4l2enc::yuv_range::full : v4l2enc::yuv_range::limited
     );
 
+    if (s->zero_copy_) {
+      const auto &layout = s->enc_.layout();
+      std::string perr;
+      if (!v4l2zc::pool::instance().configure(config.width, config.height, layout.stride, layout.size, 8, perr)) {
+        BOOST_LOG(error) << "v4l2: zero-copy buffer pool: "sv << perr;
+        return nullptr;
+      }
+    }
+
     s->rx_ = std::thread([raw = s.get()] {
       raw->rx_loop();
     });
 
-    BOOST_LOG(info) << "v4l2: using "sv << s->enc_.device_path() << ", "sv << (s->firmware_csc_ ? "firmware RGB->YUV (BT.601)"sv : "NEON RGB->NV12"sv)
+    BOOST_LOG(info) << "v4l2: using "sv << s->enc_.device_path() << ", "sv << (s->zero_copy_ ? "ZERO-COPY dma-buf, firmware RGB->YUV (BT.601)"sv : (s->firmware_csc_ ? "firmware RGB->YUV (BT.601)"sv : "NEON RGB->NV12"sv))
                     << ", "sv << cfg.width << 'x' << cfg.height << '@' << cfg.fps << ", "sv << cfg.bitrate_kbps << " kbps"sv;
     return s;
   }
@@ -133,6 +153,39 @@ namespace video {
     if (failed_) {
       return -1;
     }
+
+    if (zero_copy_) {
+      auto *z = dynamic_cast<v4l2zc::dmabuf_img_t *>(&img);
+      if (!z) {
+        if (!size_error_logged_) {
+          size_error_logged_ = true;
+          BOOST_LOG(error) << "v4l2: zero-copy session received a CPU image (capture is not in zero-copy mode)"sv;
+        }
+        return -1;
+      }
+      if (z->ref) {
+        last_ref_ = std::move(z->ref);  // new frame; the image goes back to the pool without pinning the slot
+      } else if (!last_ref_) {
+        last_ref_ = v4l2zc::pool::instance().acquire(1000);  // encoder probe: no real frame yet, content is irrelevant
+      }
+      if (!last_ref_) {
+        BOOST_LOG(error) << "v4l2: no zero-copy frame buffer available"sv;
+        return -1;
+      }
+      std::string zerr;
+      if (!enc_.acquire_slot(1000, zerr)) {
+        BOOST_LOG(error) << "v4l2: no free input slot: "sv << zerr;
+        return -1;
+      }
+      std::lock_guard<std::mutex> lk(stat_m_);
+      if (img.frame_timestamp) {
+        double w = ms_between(*img.frame_timestamp, t_start);
+        stat_.cap_wait_sum += w;
+        stat_.cap_wait_max = std::max(stat_.cap_wait_max, w);
+      }
+      return 0;
+    }
+
     if (img.width != width_ || img.height != height_ || img.pixel_pitch != 4 || !img.data) {
       if (!size_error_logged_) {
         size_error_logged_ = true;
@@ -177,8 +230,13 @@ namespace video {
       return false;
     }
     std::string err;
-    // Returns the buffer filled by convert(), or a fresh one if convert() was not called since the last submit.
-    if (!enc_.acquire_input(1000, err)) {
+    if (zero_copy_) {
+      if (!last_ref_ || !enc_.acquire_slot(1000, err)) {
+        BOOST_LOG(error) << "v4l2: zero-copy: nothing to encode / no input slot: "sv << err;
+        return false;
+      }
+    } else if (!enc_.acquire_input(1000, err)) {
+      // Returns the buffer filled by convert(), or a fresh one if convert() was not called since the last submit.
       BOOST_LOG(error) << "v4l2: acquire input failed: "sv << err;
       return false;
     }
@@ -191,7 +249,10 @@ namespace video {
       std::lock_guard<std::mutex> lk(m_);
       inflight_.push_back({frame_nr, frame_timestamp, std::move(sink), clk::now()});
     }
-    if (!enc_.submit(enc_.layout().size, static_cast<uint64_t>(frame_nr), err)) {
+    bool submitted = zero_copy_ ?
+                       enc_.submit_fd(last_ref_->fd(), enc_.layout().size, static_cast<uint64_t>(frame_nr), [ref = last_ref_] {}, err) :
+                       enc_.submit(enc_.layout().size, static_cast<uint64_t>(frame_nr), err);
+    if (!submitted) {
       BOOST_LOG(error) << "v4l2: submit failed: "sv << err;
       std::lock_guard<std::mutex> lk(m_);
       inflight_.pop_back();

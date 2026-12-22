@@ -212,6 +212,20 @@ namespace v4l2enc {
 
   bool encoder::setup_queue(bool output, int count, std::string &err) {
     uint32_t type = output ? out_type() : cap_type();
+    if (output && external_) {
+      v4l2_requestbuffers rb {};
+      rb.count = count;
+      rb.type = type;
+      rb.memory = V4L2_MEMORY_DMABUF;
+      if (!xioctl(VIDIOC_REQBUFS, &rb)) {
+        err = errno_str("REQBUFS(OUTPUT, DMABUF external)");
+        return false;
+      }
+      in_bufs_.assign(rb.count, {});
+      in_fds_.assign(rb.count, -1);
+      done_cbs_.assign(rb.count, nullptr);
+      return true;
+    }
     if (output && dmabuf_in_) {
       v4l2_requestbuffers rb {};
       rb.count = count;
@@ -486,7 +500,8 @@ if (!skipped("mode")) {
       desc << "\n";
     }
 
-    dmabuf_in_ = cfg.dmabuf_input;
+    external_ = cfg.dmabuf_external;
+    dmabuf_in_ = cfg.dmabuf_input || cfg.dmabuf_external;
     heap_path_ = cfg.dma_heap;
     // ---- buffers ----
     if (!setup_queue(true, cfg.num_input_buffers, err) || !setup_queue(false, cfg.num_output_buffers, err)) {
@@ -535,6 +550,7 @@ if (!skipped("mode")) {
       }
     }
     in_fds_.clear();
+    done_cbs_.clear();
     if (fd_ >= 0) {
       ::close(fd_);
       fd_ = -1;
@@ -554,6 +570,17 @@ if (!skipped("mode")) {
       err = errno_str("poll");
       return false;
     }
+    std::vector<std::function<void()>> finished;  // run after the lock is released
+    struct runner_t {
+      std::vector<std::function<void()>> &f;
+      ~runner_t() {
+        for (auto &fn : f) {
+          if (fn) {
+            fn();
+          }
+        }
+      }
+    } runner {finished};
     std::lock_guard<std::mutex> lk(mtx_);
     // OUTPUT: reclaim consumed input buffers
     for (;;) {
@@ -573,6 +600,10 @@ if (!skipped("mode")) {
         return false;
       }
       in_bufs_[b.index].queued = false;
+      if (external_ && b.index < done_cbs_.size() && done_cbs_[b.index]) {
+        finished.push_back(std::move(done_cbs_[b.index]));
+        done_cbs_[b.index] = nullptr;
+      }
     }
     // CAPTURE: copy out finished packets and immediately re-queue
     for (;;) {
@@ -687,6 +718,78 @@ if (!skipped("mode")) {
       return false;
     }
     in_bufs_[cur_input_].queued = true;
+    cur_input_ = -1;
+    return true;
+  }
+
+  bool encoder::acquire_slot(int timeout_ms, std::string &err) {
+    if (fd_ < 0 || !external_) {
+      err = "acquire_slot: encoder not open in external dma-buf mode";
+      return false;
+    }
+    int waited = 0;
+    for (;;) {
+      {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (cur_input_ >= 0) {
+          return true;
+        }
+        for (size_t i = 0; i < in_bufs_.size(); ++i) {
+          if (!in_bufs_[i].queued) {
+            cur_input_ = static_cast<int>(i);
+            return true;
+          }
+        }
+      }
+      if (waited >= timeout_ms) {
+        err = "timeout waiting for a free V4L2 input slot";
+        return false;
+      }
+      int step = std::min(10, timeout_ms - waited);
+      if (!pump(step, POLLOUT | POLLPRI, err)) {
+        return false;
+      }
+      waited += step;
+    }
+  }
+
+  bool encoder::submit_fd(int fd, size_t bytes_used, uint64_t pts_us, std::function<void()> done, std::string &err) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (cur_input_ < 0 || !external_) {
+      err = "submit_fd() without acquire_slot()";
+      return false;
+    }
+    if (idr_pending_) {
+      if (!set_ctrl(V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, 1)) {
+        err = errno_str("FORCE_KEY_FRAME");
+        return false;
+      }
+      idr_pending_ = false;
+    }
+    v4l2_buffer b {};
+    v4l2_plane planes[VIDEO_MAX_PLANES] {};
+    b.type = out_type();
+    b.memory = V4L2_MEMORY_DMABUF;
+    b.index = cur_input_;
+    b.timestamp.tv_sec = pts_us / 1000000ull;
+    b.timestamp.tv_usec = pts_us % 1000000ull;
+    if (mplane_) {
+      planes[0].bytesused = bytes_used;
+      planes[0].length = bytes_used;
+      planes[0].m.fd = fd;
+      b.m.planes = planes;
+      b.length = 1;
+    } else {
+      b.bytesused = bytes_used;
+      b.length = bytes_used;
+      b.m.fd = fd;
+    }
+    if (!xioctl(VIDIOC_QBUF, &b)) {
+      err = errno_str("QBUF(OUTPUT, DMABUF)");
+      return false;
+    }
+    in_bufs_[cur_input_].queued = true;
+    done_cbs_[cur_input_] = std::move(done);
     cur_input_ = -1;
     return true;
   }

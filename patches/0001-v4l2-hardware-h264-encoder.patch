@@ -1,14 +1,15 @@
 diff --git a/cmake/compile_definitions/linux.cmake b/cmake/compile_definitions/linux.cmake
-index 485e419..ca6684c 100644
+index 485e419..8843d5c 100644
 --- a/cmake/compile_definitions/linux.cmake
 +++ b/cmake/compile_definitions/linux.cmake
-@@ -10,6 +10,13 @@ else()
+@@ -10,6 +10,14 @@ else()
      add_compile_definitions(SUNSHINE_PLATFORM="linux")
  endif()
  
 +# V4L2 hardware H.264 encoder (Raspberry Pi 4/400)
 +list(APPEND PLATFORM_TARGET_FILES
 +        "${CMAKE_SOURCE_DIR}/src/v4l2/bgra_to_nv12.cpp"
++        "${CMAKE_SOURCE_DIR}/src/v4l2/dmabuf_pool.cpp"
 +        "${CMAKE_SOURCE_DIR}/src/v4l2/sps_vui.cpp"
 +        "${CMAKE_SOURCE_DIR}/src/v4l2/v4l2_encoder.cpp"
 +        "${CMAKE_SOURCE_DIR}/src/v4l2/video_v4l2.cpp")
@@ -16,6 +17,238 @@ index 485e419..ca6684c 100644
  # AppImage
  if(${SUNSHINE_BUILD_APPIMAGE})
      # use relative assets path for AppImage
+diff --git a/src/platform/linux/wayland.cpp b/src/platform/linux/wayland.cpp
+index ee3f2c3..a5b7fb9 100644
+--- a/src/platform/linux/wayland.cpp
++++ b/src/platform/linux/wayland.cpp
+@@ -337,7 +337,19 @@ namespace wl {
+     status = WAITING;
+   }
+ 
++  void dmabuf_t::destroy_zc_buffers() {
++    for (auto &b : zc_wl_buffers) {
++      if (b) {
++        wl_buffer_destroy(b);
++        b = nullptr;
++      }
++    }
++  }
++
+   dmabuf_t::~dmabuf_t() {
++    destroy_zc_buffers();
++    zc_pending.reset();
++    zc_ready.reset();
+     cleanup_gbm();
+ 
+     for (auto &frame : frames) {
+@@ -410,8 +422,79 @@ namespace wl {
+     return static_cast<std::uint32_t>(plane_count);
+   }
+ 
++  // Zero-copy: copy the screen into a pooled CMA dma-buf that the hardware encoder will read directly.
++  void dmabuf_t::create_and_copy_zc(zwlr_screencopy_frame_v1 *frame) {
++    auto &pool = v4l2zc::pool::instance();
++
++    // Nothing usable this time: drop the request but keep the frame bookkeeping consistent (the caller sees a timeout).
++    auto skip = [&](const char *why) {
++      if (!zc_warned) {
++        zc_warned = true;
++        BOOST_LOG(warning) << "[wayland] zero-copy capture: "sv << why;
++      }
++      zc_pending.reset();
++      zc_ready.reset();
++      current_frame->destroy();
++      current_frame = get_next_frame();
++      zwlr_screencopy_frame_v1_destroy(frame);
++      status = READY;
++    };
++
++    if (!pool.configured()) {
++      skip("buffer pool not configured yet (encoder session not open)");
++      return;
++    }
++    if (pool.width() != static_cast<int>(dmabuf_info.width) || pool.height() != static_cast<int>(dmabuf_info.height)) {
++      skip("compositor frame size differs from the stream size (scaling is not supported)");
++      return;
++    }
++    // The hardware converts memory order B,G,R,A/X (DRM XRGB8888/ARGB8888) correctly; other layouts are not handled.
++    if (dmabuf_info.format != DRM_FORMAT_XRGB8888 && dmabuf_info.format != DRM_FORMAT_ARGB8888) {
++      BOOST_LOG(error) << "[wayland] zero-copy capture: unsupported compositor pixel format 0x"sv << std::hex << dmabuf_info.format << std::dec;
++      skip("unsupported pixel format");
++      return;
++    }
++
++    if (zc_generation != pool.generation()) {
++      destroy_zc_buffers();
++      zc_generation = pool.generation();
++    }
++
++    auto ref = pool.acquire(100);
++    if (!ref) {
++      skip("no free frame buffer (encoder is not keeping up)");
++      return;
++    }
++
++    const auto idx = static_cast<std::size_t>(ref->index());
++    if (idx >= zc_wl_buffers.size()) {
++      skip("too many pool buffers");
++      return;
++    }
++
++    if (!zc_wl_buffers[idx]) {
++      // One wl_buffer per slot, reused for every frame. LINEAR modifier (0), single plane.
++      auto params = zwp_linux_dmabuf_v1_create_params(dmabuf_interface);
++      zwp_linux_buffer_params_v1_add(params, ref->fd(), 0, 0, pool.stride(), 0, 0);
++      zc_wl_buffers[idx] = zwp_linux_buffer_params_v1_create_immed(params, dmabuf_info.width, dmabuf_info.height, dmabuf_info.format, 0);
++      zwp_linux_buffer_params_v1_destroy(params);
++      if (!zc_wl_buffers[idx]) {
++        skip("failed to create a wl_buffer from the CMA dma-buf");
++        return;
++      }
++    }
++
++    zc_pending = std::move(ref);
++    zwlr_screencopy_frame_v1_copy(frame, zc_wl_buffers[idx]);
++  }
++
+   // DMA-BUF creation helper
+   void dmabuf_t::create_and_copy_dmabuf(zwlr_screencopy_frame_v1 *frame) {
++    if (zc_enabled) {
++      create_and_copy_zc(frame);
++      return;
++    }
++
+     if (!init_gbm()) {
+       BOOST_LOG(error) << "Failed to initialize GBM"sv;
+       zwlr_screencopy_frame_v1_destroy(frame);
+@@ -546,6 +629,10 @@ namespace wl {
+       std::chrono::duration_cast<std::chrono::steady_clock::duration>(ready_ts)
+     };
+ 
++    if (zc_enabled) {
++      zc_ready = std::move(zc_pending);  // the slot stays pinned until the encoder is done with it
++    }
++
+     // Keep the GBM buffer alive but destroy the Wayland objects
+     if (current_wl_buffer) {
+       wl_buffer_destroy(current_wl_buffer);
+@@ -561,6 +648,7 @@ namespace wl {
+   // Failed callback
+   void dmabuf_t::failed(zwlr_screencopy_frame_v1 *frame) {
+     BOOST_LOG(error) << "[wayland] Frame capture failed"sv;
++    zc_pending.reset();
+ 
+     // Clean up resources
+     cleanup_gbm();
+diff --git a/src/platform/linux/wayland.h b/src/platform/linux/wayland.h
+index 5cd24bf..f8b29b8 100644
+--- a/src/platform/linux/wayland.h
++++ b/src/platform/linux/wayland.h
+@@ -20,6 +20,7 @@
+ 
+ // local includes
+ #include "graphics.h"
++#include "src/v4l2/dmabuf_pool.h"
+ 
+ /**
+  * The classes defined in this macro block should only be used by
+@@ -196,12 +197,24 @@ namespace wl {
+     status_e status;  ///< Current state of the active screencopy request.
+     std::array<frame_t, 2> frames;  ///< Double-buffered frame descriptors.
+     frame_t *current_frame;  ///< Frame descriptor currently being filled by the compositor.
++
++    // Zero-copy mode (V4L2 hardware encoder): the compositor renders straight into pooled CMA dma-bufs that the
++    // encoder reads, so there is no GBM allocation, EGL import or GL readback per frame.
++    bool zc_enabled {false};
++    std::shared_ptr<v4l2zc::slot_ref> zc_ready;  ///< Pool slot holding the most recently completed frame.
+     zwlr_screencopy_frame_v1_listener listener;  ///< Callback table registered on screencopy frames.
+ 
+   private:
+     bool init_gbm();
+     void cleanup_gbm();
+     void create_and_copy_dmabuf(zwlr_screencopy_frame_v1 *frame);
++    void create_and_copy_zc(zwlr_screencopy_frame_v1 *frame);
++    void destroy_zc_buffers();
++
++    std::array<struct wl_buffer *, 32> zc_wl_buffers {};  ///< wl_buffer per pool slot (created once, reused every frame).
++    std::uint64_t zc_generation {0};
++    std::shared_ptr<v4l2zc::slot_ref> zc_pending;  ///< Slot the compositor is currently copying into.
++    bool zc_warned {false};
+ 
+     zwp_linux_dmabuf_v1 *dmabuf_interface {nullptr};
+     const std::map<std::uint32_t, std::vector<std::uint64_t>> *supported_modifiers {nullptr};
+diff --git a/src/platform/linux/wlgrab.cpp b/src/platform/linux/wlgrab.cpp
+index 30be46e..0b3428a 100644
+--- a/src/platform/linux/wlgrab.cpp
++++ b/src/platform/linux/wlgrab.cpp
+@@ -7,8 +7,10 @@
+ 
+ // local includes
+ #include "cuda.h"
++#include "src/config.h"
+ #include "src/logging.h"
+ #include "src/platform/common.h"
++#include "src/v4l2/dmabuf_pool.h"
+ #include "src/video.h"
+ #include "vaapi.h"
+ #include "wayland.h"
+@@ -261,6 +263,21 @@ namespace wl {
+         return status;
+       }
+ 
++      if (dmabuf.zc_enabled) {
++        // Zero-copy: hand the pooled CMA dma-buf to the hardware encoder; no EGL import / GL readback / CPU copy.
++        auto ref = std::move(dmabuf.zc_ready);
++        if (!ref) {
++          return platf::capture_e::timeout;
++        }
++        if (!pull_free_image_cb(img_out)) {
++          return platf::capture_e::interrupted;
++        }
++        auto zimg = std::static_pointer_cast<v4l2zc::dmabuf_img_t>(img_out);
++        zimg->ref = std::move(ref);
++        zimg->frame_timestamp = dmabuf.current_frame->frame_timestamp;
++        return platf::capture_e::ok;
++      }
++
+       auto current_frame = dmabuf.current_frame;
+ 
+       auto rgb_opt = egl::import_source(egl_display.get(), current_frame->sd);
+@@ -303,6 +320,17 @@ namespace wl {
+         return -1;
+       }
+ 
++      // Zero-copy capture for the V4L2 hardware encoder (Raspberry Pi): enabled when it was chosen explicitly.
++      {
++        const char *zc_env = std::getenv("SUNSHINE_V4L2_ZEROCOPY");
++        const bool zc = hwdevice_type == platf::mem_type_e::system && ::config::video.encoder == "v4l2" && !(zc_env && std::string(zc_env) == "0");
++        dmabuf.zc_enabled = zc;
++        v4l2zc::pool::instance().request(zc);
++        if (zc) {
++          BOOST_LOG(info) << "[wlgrab] zero-copy capture enabled (CMA dma-buf -> V4L2 hardware encoder)"sv;
++        }
++      }
++
+       egl_display = egl::make_display(display.get());
+       if (!egl_display) {
+         return -1;
+@@ -346,6 +374,16 @@ namespace wl {
+      * @return Allocated img object, or null when unavailable.
+      */
+     std::shared_ptr<platf::img_t> alloc_img() override {
++      if (dmabuf.zc_enabled) {
++        auto zimg = std::make_shared<v4l2zc::dmabuf_img_t>();
++        zimg->width = width;
++        zimg->height = height;
++        zimg->pixel_pitch = 4;
++        zimg->row_pitch = zimg->pixel_pitch * width;
++        zimg->data = nullptr;  // pixels live in the pooled dma-buf, never in CPU memory
++        return zimg;
++      }
++
+       auto img = std::make_shared<img_t>();
+       img->width = width;
+       img->height = height;
 diff --git a/src/video.cpp b/src/video.cpp
 index 843a19a..2f49e66 100644
 --- a/src/video.cpp

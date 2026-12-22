@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <set>
 #include <string>
@@ -34,6 +35,7 @@ namespace v4l2enc {
     int h264_level = -1;  ///< V4L2_MPEG_VIDEO_H264_LEVEL_*; -1 = 4.0
     int qp_min = -1;  ///< -1 = leave driver default
     int qp_max = -1;
+    bool dmabuf_external = false;  ///< input buffers are imported per frame (submit_fd); the caller owns the memory
     bool dmabuf_input = false;  ///< allocate input buffers from a CMA dma-heap and queue them as V4L2_MEMORY_DMABUF
     std::string dma_heap;  ///< heap node for dmabuf_input; empty = try vidbuf_cached, then linux,cma
     std::set<std::string> skip;  ///< debugging: fps,colorspace,gop,repseq,profile,level,bitrate,mode,capsize
@@ -93,6 +95,12 @@ namespace v4l2enc {
     /// Returns a writable mmap'd input buffer (size = layout().size), waiting up to timeout_ms for a free one.
     /// nullptr on timeout/error. Must be followed by submit() before the next acquire().
     uint8_t *acquire_input(int timeout_ms, std::string &err);
+    /// External dma-buf mode (config.dmabuf_external): wait for a free V4L2 queue slot.
+    bool acquire_slot(int timeout_ms, std::string &err);
+    /// Queue a caller-owned dma-buf (e.g. a compositor-rendered CMA frame) in the slot from acquire_slot().
+    /// `done` runs once the hardware has finished reading it (from whichever thread dequeues it).
+    bool submit_fd(int fd, size_t bytes_used, uint64_t pts_us, std::function<void()> done, std::string &err);
+
     /// Queue the buffer returned by acquire_input().
     bool submit(size_t bytes_used, uint64_t pts_us, std::string &err);
 
@@ -136,6 +144,8 @@ namespace v4l2enc {
     std::string describe_;
     input_layout layout_;
     std::vector<buf> in_bufs_;
+    std::vector<std::function<void()>> done_cbs_;  ///< per input slot, external dma-buf mode
+    bool external_ = false;
     std::vector<int> in_fds_;  ///< dma-heap fds backing in_bufs_ (dmabuf_input mode)
     bool dmabuf_in_ = false;
     std::vector<buf> cap_bufs_;
