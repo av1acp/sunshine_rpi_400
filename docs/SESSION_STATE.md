@@ -1,3 +1,36 @@
+# SESSION STATE (read this first)
+
+**Latest session code:** `SUN400-261223-A08B38-V`  (verify: `tools/session-code.sh --verify SUN400-261223-A08B38-V`; make a new code for a new session: `tools/session-code.sh`)
+Previous code: `SUN400-261219-BE152F-E`
+
+To resume in a new chat: say the session code, repo `av1acp/sunshine_rpi_400`, and ask Claude to read this file + `docs/PHASE2_DESIGN.md` (sections 8-13 hold all measurements). The user wants: **full hardware video acceleration for Sunshine on Raspberry Pi 400** (user replies in Hinglish; always answer in Hinglish). A temporary GitHub token is given by the user in chat each time - never store it.
+
+## Where we stopped (end of session SUN400-261223-A08B38-V)
+DONE and verified on the Pi 400:
+- CI (ccache): ~4.5 min builds. Workflows: `build.yml` (Sunshine .deb -> release `build-N`), `v4l2-tool.yml` (test tools -> release `v4l2enc-N`).
+- Hardware H.264 encoder via V4L2 (`src/v4l2/v4l2_encoder.*`): 1080p60, level auto (4.2 for 1080p60), i_period control (gop_size is ignored by firmware), VBR bitrate accurate, async packet receiver thread, thread-safe, ~20 ms hardware latency pipelined.
+- NEON BGRA->NV12 (`bgra_to_nv12.*`) bit-exact, 3.1 ms/frame; SPS colour injection (`sps_vui.*`) verified by ffprobe.
+- Patch `patches/0001-v4l2-hardware-h264-encoder.patch` (video.cpp hooks + wayland.h/.cpp + wlgrab.cpp + linux.cmake). Our files in `src/v4l2/*` are copied into the upstream tree by CI. Sunshine on the Pi finds `h264_v4l2 [v4l2]`, real Moonlight (Android) streams the desktop (1080p60, colours ok after SPS fix).
+- Zero-copy (Option B) code written, CI build-12 OK and installed on the Pi, probe passed with `ZERO-COPY dma-buf` message: pooled CMA dma-bufs (`dmabuf_pool.*`), compositor screencopy renders into them, encoder imports fd (V4L2 DMABUF external mode), firmware RGB->YUV (BT.601, declared in SPS). Feasibility proven separately: encoder imports CMA heap buffers, pixel data correct.
+
+NOT YET VERIFIED (next steps, in order):
+1. **End-to-end zero-copy stream with real Moonlight** (never tested live): start Sunshine, connect Moonlight 1920x1080@60, check log for `[wlgrab] zero-copy capture enabled`, `[wayland] zero-copy capture:` warnings, `v4l2 stats`, picture + colours (client may ignore SPS 601 -> colour shift; if so consider env/override). 
+2. Measure CPU (`top -H`): expect `video::capture` thread to drop from ~48% to a few %.
+3. Fix/handle: **CMA free fluctuates wildly (22 MB .. 265 MB .. 372 kB)**; zero-copy needs ~8 x 8.3 MB. If `dmabuf pool` allocation fails the v4l2 encoder probe fails. Investigate who holds CMA (Brave/compositor/leaked V4L2 buffers?), consider fewer pool buffers (6) or `cma-size` bytes param. NOTE: overlay param `cma-768` is INVALID (max predefined `cma-512`, default already 512 MB); config.txt was restored to the original `dtoverlay=vc4-kms-v3d`. Valid larger form would be `dtoverlay=vc4-kms-v3d,cma-size=<bytes>` (only /boot/firmware/config.txt may be edited, with user permission).
+4. Stream scaling: client resolution != display resolution (e.g. 720p) currently fails (black screen, "scaling is not implemented"). Fix options: only offer display resolution, or implement scaling (zero-copy path cannot scale with the CPU).
+5. Audio uses ~45% of a core (Opus + pipewire): consider options to lower it.
+6. Phase 5 (productization): systemd user unit (the .deb ships none), udev/permissions, default `capture = wlr` (portalgrab blocks on a dialog), CSRF origins for the web UI, persistent Wi-Fi power-save off (resets on reboot; 2.4 GHz Wi-Fi, eth0 down), rollback instructions.
+
+## Pi runtime facts (for the next session)
+- Pi 400, Debian trixie, kernel 6.18 rpt, labwc (wlroots), HDMI-A-2 1920x1080 monitor, MCP server "Tailfc895e MCP" reaches the Pi (load with tool_search `start_process`; tools: start_process, interact_with_process, read_process_output ...). /tmp is cleared on reboot: keep work in `~/v4l2t` (tools, .debs), `~/sun-test` (logs).
+- Run Sunshine manually: `XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-0 setsid nohup sunshine > ~/sun-test/runN.log 2>&1 < /dev/null &` (wait for ports to free after `pkill -x sunshine`). Config `~/.config/sunshine/sunshine.conf`: `encoder = v4l2`, `capture = wlr`, `min_log_level = 1`, `csrf_allowed_origins = https://192.168.1.103:47990,https://192.168.5.242:47990`. Web UI https://192.168.1.103:47990 (user set credentials himself).
+- `/usr/bin/sunshine` caps must stay `cap_sys_admin,cap_sys_nice=p` (a `setcap` without cap_sys_admin removes it; restore with `sudo setcap cap_sys_admin,cap_sys_nice+p /usr/bin/sunshine`).
+- Download release assets with `wget -T 30 -t 1 -O file.new URL && mv` (a stalled `wget -O file` truncates the old file).
+- Wi-Fi power save: `sudo iw dev wlan0 set power_save off` (not persistent).
+- Findings: YouTube in Brave uses VP9 software decode (~170% CPU, drops frames by itself); test smoothness with lighter workloads.
+
+---
+# HISTORY (older notes from earlier sessions)
 # SESSION STATE — resume point
 
 **Session code:** `SUN400-261219-BE152F-E`  (verify: `tools/session-code.sh --verify SUN400-261219-BE152F-E`; new code for a new session: `tools/session-code.sh`)
