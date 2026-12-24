@@ -35,6 +35,14 @@ NOT YET VERIFIED (next steps, in order):
 - CMA free 184-228 MB during test, no alloc failures. v3d GEM BOs (desktop clients, /sys/kernel/debug/dri/0/bo_stats) cause the fluctuation; Sunshine pool = 8x8.3 MB, held even when idle.
 - Open: fps < 60, CPU fluctuation, release pool when idle. Use `sudo -n` (MCP root=true asks a password). Monitor: ~/sun-test/mon.sh <out>.
 
+## Automated loopback test (2026-12-25, build-13 = fence fix)
+- Headless client: release `moonlight-client-2` (moonlight-embedded built in debian:trixie by workflow moonlight-test-client.yml). Run: `LD_LIBRARY_PATH=. ./moonlight-embedded stream 127.0.0.1 -app Desktop -1080 -fps 60 -platform fake -viewonly`. Needs `-viewonly` (no gamepad mapping file). Pairing: web creds are only hashed in state, so a test cert was added to named_devices as `AUTOTEST-claude` (scripts ~/sun-test/autotest-add-client.sh / -del-client.sh; Sunshine must be stopped while editing). Test driver: ~/sun-test/autotest.sh <tag> <secs>.
+- RESULT: the GPU fence race was real. With the light load (ffplay 320x180 scaled fullscreen) the GPU write was still pending on ~100% of frames, wait avg ~24 ms. With heavier desktop load ~50-60% of frames, wait ~10-13 ms.
+- fps with fence wait: 35-38 fps (light load), 24-26 fps (heavy load: load avg 10+). Before the fix 40-46 fps but with torn frames. encode submit->packet 23-25 ms (light). Frame processing latency avg ~57 ms.
+- Bottleneck is now the GPU screencopy copy (~24 ms per 1080p XRGB frame, v3d). Ideas: keep 2+ screencopy requests in flight (pipelining), smaller capture size, damage-based skipping, check if labwc renders the copy at vblank.
+- CPU: arm clock fixed 1.8 GHz (ondemand), no throttling -> governor NOT the cause of fluctuation. Audio is: Sunshine audio thread 15-22% + pipewire ~17% + pipewire-pulse ~13%. A root `usbip` process (not ours) spiked to ~95% of a core once.
+- CMA: free dropped to ~60 MB while ffplay + stream ran (v3d BOs ~250 MB + dma-bufs ~180 MB); no allocation failures.
+
 ---
 # HISTORY (older notes from earlier sessions)
 # SESSION STATE — resume point
