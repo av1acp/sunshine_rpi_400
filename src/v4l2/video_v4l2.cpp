@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <poll.h>
 #include <string>
 
 using namespace std::literals;
@@ -144,7 +145,8 @@ namespace video {
     BOOST_LOG(debug) << "v4l2 stats: "sv << stat_.frames << " frames, "sv << static_cast<int>(n / secs + 0.5) << " fps | capture->convert wait avg/max "sv
                      << round1(stat_.cap_wait_sum / n) << '/' << round1(stat_.cap_wait_max) << " ms | convert "sv
                      << round1(stat_.conv_sum / n) << '/' << round1(stat_.conv_max) << " ms | encode (submit->packet) "sv
-                     << round1(stat_.enc_sum / n) << '/' << round1(stat_.enc_max) << " ms"sv;
+                     << round1(stat_.enc_sum / n) << '/' << round1(stat_.enc_max) << " ms | GPU fence pending "sv << stat_.fence_waits << " frames, wait avg/max "sv
+                     << round1(stat_.fence_waits ? stat_.fence_sum / stat_.fence_waits : 0.0) << '/' << round1(stat_.fence_max) << " ms"sv;
     stat_ = stat_t {};
   }
 
@@ -165,6 +167,22 @@ namespace video {
       }
       if (z->ref) {
         last_ref_ = std::move(z->ref);  // new frame; the image goes back to the pool without pinning the slot
+
+        // The compositor reports "ready" once the GPU copy is submitted, not necessarily finished, and the
+        // V4L2 firmware ignores implicit fences. POLLIN on a dma-buf waits for its pending GPU writes;
+        // without this the encoder can read a half-written frame (tearing).
+        pollfd pfd {last_ref_->fd(), POLLIN, 0};
+        if (::poll(&pfd, 1, 0) == 0) {
+          const auto w0 = clk::now();
+          if (::poll(&pfd, 1, 100) <= 0) {
+            BOOST_LOG(warning) << "v4l2: zero-copy: GPU fence wait timed out"sv;
+          }
+          const double fw = ms_between(w0, clk::now());
+          std::lock_guard<std::mutex> flk(stat_m_);
+          ++stat_.fence_waits;
+          stat_.fence_sum += fw;
+          stat_.fence_max = std::max(stat_.fence_max, fw);
+        }
       } else if (!last_ref_) {
         last_ref_ = v4l2zc::pool::instance().acquire(1000);  // encoder probe: no real frame yet, content is irrelevant
       }

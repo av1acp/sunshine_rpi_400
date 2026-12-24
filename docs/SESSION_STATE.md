@@ -29,6 +29,12 @@ NOT YET VERIFIED (next steps, in order):
 - Wi-Fi power save: `sudo iw dev wlan0 set power_save off` (not persistent).
 - Findings: YouTube in Brave uses VP9 software decode (~170% CPU, drops frames by itself); test smoothness with lighter workloads.
 
+## Live zero-copy test (2026-12-24, build-12)
+- video::capture CPU ~48% -> ~4%; Sunshine total ~70-85% and fluctuating (audio ~18%, session/stream threads). Stream 36-46 fps of 60; encode submit->packet ~30 ms avg (spikes 200 ms).
+- User saw tearing + laggy mouse. Suspected: wlroots `ready` before GPU finished; V4L2 ignores implicit fences. Fix: poll(POLLIN) on the dma-buf in convert(); stats line shows "GPU fence pending". NOT verified live.
+- CMA free 184-228 MB during test, no alloc failures. v3d GEM BOs (desktop clients, /sys/kernel/debug/dri/0/bo_stats) cause the fluctuation; Sunshine pool = 8x8.3 MB, held even when idle.
+- Open: fps < 60, CPU fluctuation, release pool when idle. Use `sudo -n` (MCP root=true asks a password). Monitor: ~/sun-test/mon.sh <out>.
+
 ---
 # HISTORY (older notes from earlier sessions)
 # SESSION STATE — resume point

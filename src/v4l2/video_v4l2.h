@@ -134,6 +134,8 @@ namespace video {
       double cap_wait_sum = 0, cap_wait_max = 0;  ///< capture timestamp -> start of convert()
       double conv_sum = 0, conv_max = 0;  ///< convert() duration
       double enc_sum = 0, enc_max = 0;  ///< submit -> packet from hardware
+      uint64_t fence_waits = 0;  ///< frames whose GPU write was still pending at convert()
+      double fence_sum = 0, fence_max = 0;  ///< time spent waiting for those
       time_point_t since = std::chrono::steady_clock::now();
     } stat_;
     std::mutex stat_m_;
