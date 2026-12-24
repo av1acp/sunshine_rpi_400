@@ -1,0 +1,35 @@
+name: build-moonlight-test-client
+
+# Headless Moonlight client (moonlight-embedded, "-platform fake") used to run automated stream tests on the Pi.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - name: Dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake build-essential pkg-config git libopus-dev libexpat1-dev libasound2-dev libudev-dev \
+            libavcodec-dev libavutil-dev libcurl4-openssl-dev libevdev-dev libpulse-dev libssl-dev uuid-dev libenet-dev libxml2-dev
+      - name: Build moonlight-embedded
+        run: |
+          git clone --recursive --depth 1 https://github.com/moonlight-stream/moonlight-embedded.git
+          cd moonlight-embedded && mkdir build && cd build
+          cmake .. -DCMAKE_BUILD_TYPE=Release
+          make -j4
+          ls -la moonlight
+          ldd moonlight | tee ../../ldd.txt
+          mkdir -p ../../out && cp moonlight ../../out/moonlight-embedded && cp ../../ldd.txt ../../out/moonlight-embedded.ldd.txt
+          ls ../ -R | grep -i "\.conf" | head
+      - name: Publish
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: moonlight-client-1
+          name: moonlight-client-1
+          files: out/*
