@@ -16,7 +16,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq cmake build-essential pkg-config git libopus-dev libexpat1-dev libasound2-dev libudev-dev \
-            libavcodec-dev libavutil-dev libcurl4-openssl-dev libevdev-dev libpulse-dev libssl-dev uuid-dev libenet-dev libxml2-dev
+            libavcodec-dev libavutil-dev libcurl4-openssl-dev libevdev-dev libpulse-dev libssl-dev uuid-dev libenet-dev libxml2-dev libavahi-client-dev
       - name: Build moonlight-embedded
         run: |
           git clone --recursive --depth 1 https://github.com/moonlight-stream/moonlight-embedded.git
