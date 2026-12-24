@@ -1,6 +1,7 @@
 name: build-moonlight-test-client
 
 # Headless Moonlight client (moonlight-embedded, "-platform fake") used to run automated stream tests on the Pi.
+# Built inside debian:trixie so the libraries match the Pi's OS.
 on:
   workflow_dispatch:
 
@@ -12,24 +13,32 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:
-      - name: Dependencies
+      - name: Build in debian:trixie
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq cmake build-essential pkg-config git libopus-dev libexpat1-dev libasound2-dev libudev-dev \
-            libavcodec-dev libavutil-dev libcurl4-openssl-dev libevdev-dev libpulse-dev libssl-dev uuid-dev libenet-dev libxml2-dev libavahi-client-dev libsdl2-dev libx11-dev libva-dev libvdpau-dev libegl-dev libgles-dev libdrm-dev
-      - name: Build moonlight-embedded
-        run: |
-          git clone --recursive --depth 1 https://github.com/moonlight-stream/moonlight-embedded.git
-          cd moonlight-embedded && mkdir build && cd build
-          cmake .. -DCMAKE_BUILD_TYPE=Release
-          make -j4
-          ls -la moonlight
-          ldd moonlight | tee ../../ldd.txt
-          mkdir -p ../../out && cp moonlight ../../out/moonlight-embedded && cp ../../ldd.txt ../../out/moonlight-embedded.ldd.txt
-          ls ../ -R | grep -i "\.conf" | head
+          mkdir -p work out
+          docker run --rm -v "$PWD/work:/w" -v "$PWD/out:/out" debian:trixie bash -ec '
+            apt-get update -qq
+            apt-get install -y -qq cmake build-essential pkg-config git ca-certificates libopus-dev libexpat1-dev libasound2-dev libudev-dev \
+              libavcodec-dev libavutil-dev libcurl4-openssl-dev libevdev-dev libpulse-dev libssl-dev uuid-dev libenet-dev libxml2-dev \
+              libavahi-client-dev libsdl2-dev libx11-dev libva-dev libvdpau-dev libegl-dev libgles-dev libdrm-dev
+            cd /w
+            git clone --recursive --depth 1 https://github.com/moonlight-stream/moonlight-embedded.git
+            cd moonlight-embedded && mkdir build && cd build
+            cmake .. -DCMAKE_BUILD_TYPE=Release
+            make -j4
+            mkdir -p /out/pkg
+            cp moonlight /out/pkg/moonlight-embedded
+            find . -name "libgamestream.so*" -o -name "libmoonlight-common.so*" | xargs -I{} cp -a {} /out/pkg/
+            cd /out/pkg && LD_LIBRARY_PATH=. ldd moonlight-embedded > ../ldd.txt; cat ../ldd.txt
+            ls -la /out/pkg
+            tar czf /out/moonlight-client-trixie.tar.gz -C /out/pkg .
+          '
+          ls -la out
       - name: Publish
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: moonlight-client-1
-          name: moonlight-client-1
-          files: out/*
+          tag_name: moonlight-client-2
+          name: moonlight-client-2
+          files: |
+            out/moonlight-client-trixie.tar.gz
+            out/ldd.txt
